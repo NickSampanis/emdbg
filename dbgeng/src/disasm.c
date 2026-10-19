@@ -10,8 +10,8 @@
 
 #define EPILOG_MAX_INSNS 16u
 
-static void zydis_mode(dbg_cpu_mode mode, ZydisMachineMode *machine_mode,
-                       ZydisStackWidth *stack_width)
+static void zydis_mode(IN dbg_cpu_mode mode, OUT ZydisMachineMode *machine_mode,
+                       OUT ZydisStackWidth *stack_width)
 {
     switch (mode) {
         case DBG_MODE_REAL16:
@@ -33,8 +33,8 @@ static void zydis_mode(dbg_cpu_mode mode, ZydisMachineMode *machine_mode,
     *stack_width = ZYDIS_STACK_WIDTH_64;
 }
 
-bool disasm_decode(dbg_cpu_mode mode, uint64_t addr, const uint8_t *buf, uint32_t len,
-                   dbg_insn *out, bool *step_over)
+bool disasm_decode(IN dbg_cpu_mode mode, IN uint64_t addr, IN const uint8_t *buf, IN uint32_t len,
+                   OUT dbg_insn *decoded, OPT_OUT bool *step_over)
 {
     ZydisDecoder            decoder;
     ZydisFormatter          formatter;
@@ -46,8 +46,8 @@ bool disasm_decode(dbg_cpu_mode mode, uint64_t addr, const uint8_t *buf, uint32_
     bool                    over;
 
     over = false;
-    memset(out, 0, sizeof *out);
-    out->addr = addr;
+    memset(decoded, 0, sizeof *decoded);
+    decoded->addr = addr;
     if (step_over)
         *step_over = false;
     if (!len)
@@ -56,62 +56,63 @@ bool disasm_decode(dbg_cpu_mode mode, uint64_t addr, const uint8_t *buf, uint32_
     zydis_mode(mode, &machine_mode, &stack_width);
     if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, machine_mode, stack_width)) ||
         !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, buf, len, &insn, operands))) {
-        out->len = 1;
-        out->bytes[0] = buf[0];
-        snprintf(out->text, sizeof out->text, "db %02xh", buf[0]);
+        decoded->len = 1;
+        decoded->bytes[0] = buf[0];
+        snprintf(decoded->text, sizeof decoded->text, "db %02xh", buf[0]);
         return false;
     }
 
-    out->valid = true;
-    out->len = insn.length;
-    memcpy(out->bytes, buf, insn.length);
+    decoded->valid = true;
+    decoded->len = insn.length;
+    memcpy(decoded->bytes, buf, insn.length);
     ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL);
     ZydisFormatterFormatInstruction(&formatter, &insn, operands, insn.operand_count_visible,
-                                    out->text, sizeof out->text, addr, ZYAN_NULL);
+                                    decoded->text, sizeof decoded->text, addr, ZYAN_NULL);
 
     switch (insn.meta.category) {
         case ZYDIS_CATEGORY_CALL:
-            out->flow = DBG_FLOW_CALL;
+            decoded->flow = DBG_FLOW_CALL;
             over = true;
             break;
         case ZYDIS_CATEGORY_COND_BR:
-            out->flow = DBG_FLOW_JCC;
+            decoded->flow = DBG_FLOW_JCC;
             break;
         case ZYDIS_CATEGORY_UNCOND_BR:
-            out->flow = DBG_FLOW_JMP;
+            decoded->flow = DBG_FLOW_JMP;
             break;
         case ZYDIS_CATEGORY_RET:
-            out->flow = DBG_FLOW_RET;
+            decoded->flow = DBG_FLOW_RET;
             break;
         case ZYDIS_CATEGORY_INTERRUPT:
-            out->flow = DBG_FLOW_INT;
+            decoded->flow = DBG_FLOW_INT;
             over = true;
             break;
         case ZYDIS_CATEGORY_SYSCALL:
-            out->flow = DBG_FLOW_SYSCALL;
+            decoded->flow = DBG_FLOW_SYSCALL;
             over = true;
             break;
         default:
-            out->flow = DBG_FLOW_NONE;
+            decoded->flow = DBG_FLOW_NONE;
             break;
     }
     if (insn.attributes & (ZYDIS_ATTRIB_HAS_REP | ZYDIS_ATTRIB_HAS_REPE | ZYDIS_ATTRIB_HAS_REPNE))
         over = true;
 
-    if ((out->flow == DBG_FLOW_CALL || out->flow == DBG_FLOW_JMP || out->flow == DBG_FLOW_JCC) &&
+    if ((decoded->flow == DBG_FLOW_CALL || decoded->flow == DBG_FLOW_JMP ||
+         decoded->flow == DBG_FLOW_JCC) &&
         insn.operand_count_visible > 0 && operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
         operands[0].imm.is_relative &&
         ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&insn, &operands[0], addr, &target))) {
-        out->target = target;
-        out->has_target = true;
+        decoded->target = target;
+        decoded->has_target = true;
     }
     if (step_over)
         *step_over = over;
     return true;
 }
 
-static void mark_bytes(uint8_t *wildcard, uint32_t position, uint8_t offset, uint8_t bits,
-                       uint8_t length)
+static void mark_bytes(OUT uint8_t *wildcard, IN uint32_t position, IN uint8_t offset,
+                       IN uint8_t bits, IN uint8_t length)
 {
     uint32_t index;
 
@@ -119,8 +120,8 @@ static void mark_bytes(uint8_t *wildcard, uint32_t position, uint8_t offset, uin
         wildcard[position + offset + index] = 1;
 }
 
-static bool address_displacement(const ZydisDecodedInstruction *insn,
-                                 const ZydisDecodedOperand *operands, bool wide)
+static bool address_displacement(IN const ZydisDecodedInstruction *insn,
+                                 IN const ZydisDecodedOperand *operands, IN bool wide)
 {
     uint32_t index;
 
@@ -139,8 +140,8 @@ static bool address_displacement(const ZydisDecodedInstruction *insn,
     return false;
 }
 
-uint32_t disasm_address_mask(dbg_cpu_mode mode, const uint8_t *buf, uint32_t len,
-                             uint8_t *wildcard, uint8_t *starts)
+uint32_t disasm_address_mask(IN dbg_cpu_mode mode, IN const uint8_t *buf, IN uint32_t len,
+                             OUT uint8_t *wildcard, OUT uint8_t *starts)
 {
     ZydisDecoder            decoder;
     ZydisDecodedInstruction insn;
@@ -174,12 +175,12 @@ uint32_t disasm_address_mask(dbg_cpu_mode mode, const uint8_t *buf, uint32_t len
     return position;
 }
 
-static bool is_rsp_operand(const ZydisDecodedOperand *operand)
+static bool is_rsp_operand(IN const ZydisDecodedOperand *operand)
 {
     return operand->type == ZYDIS_OPERAND_TYPE_REGISTER && operand->reg.value == ZYDIS_REGISTER_RSP;
 }
 
-bool disasm_epilog(const uint8_t *code, uint32_t len, epilog_info *out)
+bool disasm_epilog(IN const uint8_t *code, IN uint32_t len, OUT epilog_info *epilog)
 {
     ZydisDecoder            decoder;
     ZydisDecodedInstruction insn;
@@ -190,8 +191,8 @@ bool disasm_epilog(const uint8_t *code, uint32_t len, epilog_info *out)
 
     position = 0;
     total = 0;
-    memset(out, 0, sizeof *out);
-    out->base = "rsp";
+    memset(epilog, 0, sizeof *epilog);
+    epilog->base = "rsp";
     if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)))
         return false;
     for (count = 0; count < EPILOG_MAX_INSNS && position < len; count++) {
@@ -207,21 +208,21 @@ bool disasm_epilog(const uint8_t *code, uint32_t len, epilog_info *out)
                    operands[1].mem.index == ZYDIS_REGISTER_NONE &&
                    operands[1].mem.base != ZYDIS_REGISTER_NONE &&
                    operands[1].mem.base != ZYDIS_REGISTER_RIP) {
-            out->base = ZydisRegisterGetString(operands[1].mem.base);
+            epilog->base = ZydisRegisterGetString(operands[1].mem.base);
             total = operands[1].mem.disp.value;
         } else if (insn.mnemonic == ZYDIS_MNEMONIC_POP &&
                    operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
                    operands[0].size == 64) {
-            if (out->pop_count < EPILOG_MAX_POPS) {
-                out->pops[out->pop_count] = ZydisRegisterGetString(operands[0].reg.value);
-                out->pop_offsets[out->pop_count] = total;
-                out->pop_count++;
+            if (epilog->pop_count < EPILOG_MAX_POPS) {
+                epilog->pops[epilog->pop_count] = ZydisRegisterGetString(operands[0].reg.value);
+                epilog->pop_offsets[epilog->pop_count] = total;
+                epilog->pop_count++;
             }
             total += 8;
         } else if (insn.mnemonic == ZYDIS_MNEMONIC_RET ||
                    (count > 0 && insn.mnemonic == ZYDIS_MNEMONIC_JMP)) {
-            out->cfa_offset = total + 8;
-            return out->base != NULL;
+            epilog->cfa_offset = total + 8;
+            return epilog->base != NULL;
         } else {
             return false;
         }
@@ -230,7 +231,8 @@ bool disasm_epilog(const uint8_t *code, uint32_t len, epilog_info *out)
     return false;
 }
 
-dbg_status dbg_disasm(dbg_ctx *dbg, uint64_t addr, dbg_insn *out, uint32_t max, uint32_t *count)
+dbg_status dbg_disasm(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_insn *insns, IN uint32_t max,
+                      OUT uint32_t *count)
 {
     uint8_t   *buf;
     uint32_t   size;
@@ -260,10 +262,10 @@ dbg_status dbg_disasm(dbg_ctx *dbg, uint64_t addr, dbg_insn *out, uint32_t max, 
     }
     while (decoded < max && pos < done) {
         valid = disasm_decode(dbg_get_cpu_mode(dbg), addr + pos, buf + pos, done - pos,
-                              &out[decoded], NULL);
+                              &insns[decoded], NULL);
         if (!valid && done < size && done - pos < 15)
             break;
-        pos += out[decoded].len;
+        pos += insns[decoded].len;
         decoded++;
     }
     free(buf);

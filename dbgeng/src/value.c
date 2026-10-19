@@ -10,11 +10,13 @@
 #define TYPE_TEXT           128
 #define NAME_TEXT           128
 #define MAX_TYPE_DEPTH      16
+#define MAX_ARRAY_DIMENSIONS 8
 #define MAX_ELEMENTS_SHOWN  16
 #define MAX_STRING_PREVIEW  64
 #define MAX_CHILD_ELEMENTS  64
 #define EXPR_TEXT           256
 #define NONVOLATILE_GPRS    0xf0e8u
+#define SYSV_NONVOLATILE    0xf028u
 
 typedef enum value_kind {
     VALUE_MEMORY,
@@ -50,21 +52,21 @@ typedef struct value {
 } value;
 
 typedef struct dx_parser {
-    dbg_ctx  *dbg;
-    cmd_args *args;
-    frame     frame;
+    dbg_ctx     *dbg;
+    cmd_args    *args;
+    const frame *frame;
 } dx_parser;
 
 static const sym_type no_type;
 
-static const sym_type *type_at(const sym_module *module, uint32_t index)
+static const sym_type *type_at(OPT_IN const sym_module *module, IN uint32_t index)
 {
     if (!module || !module->types || index >= module->pub.type_count)
         return &no_type;
     return &module->types[index];
 }
 
-static uint32_t strip_typedefs(const sym_module *module, uint32_t index)
+static uint32_t strip_typedefs(IN const sym_module *module, IN uint32_t index)
 {
     int depth;
 
@@ -76,12 +78,12 @@ static uint32_t strip_typedefs(const sym_module *module, uint32_t index)
     return index;
 }
 
-static const sym_type *real_type(const sym_module *module, uint32_t index)
+static const sym_type *real_type(IN const sym_module *module, IN uint32_t index)
 {
     return type_at(module, strip_typedefs(module, index));
 }
 
-static uint64_t type_size(const sym_module *module, uint32_t index, int depth)
+static uint64_t type_size(IN const sym_module *module, IN uint32_t index, IN int depth)
 {
     const sym_type *type;
 
@@ -93,14 +95,39 @@ static uint64_t type_size(const sym_module *module, uint32_t index, int depth)
     return 0;
 }
 
-static uint64_t value_size(const value *val)
+static uint64_t value_size(IN const value *val)
 {
     if (val->address_of || !val->type)
         return 8;
     return type_size(val->module, val->type, 0);
 }
 
-static void type_name(const sym_module *module, uint32_t index, char *buf, size_t cap, int depth)
+static void type_name(IN const sym_module *module, IN uint32_t index, OUT char *buf, IN size_t cap,
+                      IN int depth);
+
+static void array_name(IN const sym_module *module, IN const sym_type *type, OUT char *buf,
+                       IN size_t cap, IN int depth)
+{
+    uint32_t counts[MAX_ARRAY_DIMENSIONS];
+    uint32_t dimensions;
+    uint32_t dimension;
+    size_t   len;
+
+    dimensions = 0;
+    while (type->kind == SYM_TYPE_ARRAY && dimensions < MAX_ARRAY_DIMENSIONS) {
+        counts[dimensions++] = type->count;
+        if (type_at(module, type->target)->kind != SYM_TYPE_ARRAY)
+            break;
+        type = type_at(module, type->target);
+    }
+    type_name(module, type->target, buf, cap, depth + 1);
+    len = strlen(buf);
+    for (dimension = 0; dimension < dimensions && len < cap; dimension++)
+        len += (size_t)snprintf(buf + len, cap - len, "[%u]", counts[dimension]);
+}
+
+static void type_name(IN const sym_module *module, IN uint32_t index, OUT char *buf, IN size_t cap,
+                      IN int depth)
 {
     const sym_type *type;
     char            inner[TYPE_TEXT];
@@ -120,8 +147,7 @@ static void type_name(const sym_module *module, uint32_t index, char *buf, size_
             snprintf(buf, cap, "%s *", inner);
             return;
         case SYM_TYPE_ARRAY:
-            type_name(module, type->target, inner, sizeof inner, depth + 1);
-            snprintf(buf, cap, "%s[%u]", inner, type->count);
+            array_name(module, type, buf, cap, depth);
             return;
         case SYM_TYPE_STRUCT:
             snprintf(buf, cap, "struct <anonymous>");
@@ -156,7 +182,7 @@ static void type_name(const sym_module *module, uint32_t index, char *buf, size_
     }
 }
 
-static void value_type_name(const value *val, char *buf, size_t cap)
+static void type_by_value(IN const value *val, OUT char *buf, IN size_t cap)
 {
     char inner[TYPE_TEXT];
 
@@ -168,7 +194,8 @@ static void value_type_name(const value *val, char *buf, size_t cap)
     snprintf(buf, cap, "%s *", inner);
 }
 
-static dbg_status read_virtual(dbg_ctx *dbg, uint64_t addr, void *buf, uint32_t len)
+static dbg_status read_virtual(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT void *buf,
+                               IN uint32_t len)
 {
     uint32_t   done;
     dbg_status status;
@@ -180,7 +207,7 @@ static dbg_status read_virtual(dbg_ctx *dbg, uint64_t addr, void *buf, uint32_t 
     return status == DBG_OK ? DBG_E_FAULT : status;
 }
 
-static dbg_status value_load(dbg_ctx *dbg, const value *val, uint64_t *out)
+static dbg_status value_load(IN OUT dbg_ctx *dbg, IN const value *val, OUT uint64_t *loaded)
 {
     uint8_t    bytes[8];
     uint64_t   size;
@@ -190,7 +217,7 @@ static dbg_status value_load(dbg_ctx *dbg, const value *val, uint64_t *out)
 
     raw = 0;
     if (val->kind == VALUE_IMMEDIATE) {
-        *out = val->bits;
+        *loaded = val->bits;
         return DBG_OK;
     }
     size = value_size(val);
@@ -203,11 +230,11 @@ static dbg_status value_load(dbg_ctx *dbg, const value *val, uint64_t *out)
         raw |= (uint64_t)bytes[index] << (index * 8);
     if (val->bit_size && val->bit_size < 64)
         raw = (raw >> val->bit_offset) & ((1ull << val->bit_size) - 1);
-    *out = raw;
+    *loaded = raw;
     return DBG_OK;
 }
 
-static int64_t sign_extend(uint64_t raw, uint32_t bits)
+static int64_t sign_extend(IN uint64_t raw, IN uint32_t bits)
 {
     if (bits == 0 || bits >= 64)
         return (int64_t)raw;
@@ -216,7 +243,7 @@ static int64_t sign_extend(uint64_t raw, uint32_t bits)
     return (int64_t)raw;
 }
 
-static bool char_like(const sym_module *module, uint32_t index)
+static bool char_like(IN const sym_module *module, IN uint32_t index)
 {
     const sym_type *type;
 
@@ -224,8 +251,8 @@ static bool char_like(const sym_module *module, uint32_t index)
     return (type->flags & SYM_TYPE_CHAR) && (type->size == 1 || type->size == 2);
 }
 
-static void append_string(dbg_ctx *dbg, const sym_module *module, uint32_t char_type,
-                          uint64_t addr, uint32_t limit, char *buf, size_t cap)
+static void append_string(IN OUT dbg_ctx *dbg, IN const sym_module *module, IN uint32_t char_type,
+                          IN uint64_t addr, IN uint32_t limit, IN OUT char *buf, IN size_t cap)
 {
     uint8_t  bytes[MAX_STRING_PREVIEW * 2];
     char     text[MAX_STRING_PREVIEW + 1];
@@ -250,8 +277,8 @@ static void append_string(dbg_ctx *dbg, const sym_module *module, uint32_t char_
     snprintf(buf + len, cap - len, " \"%s%s\"", width == 2 ? "L" : "", text);
 }
 
-static void format_number(const sym_type *type, uint64_t raw, uint32_t bits, char *buf,
-                          size_t cap)
+static void format_number(IN const sym_type *type, IN uint64_t raw, IN uint32_t bits, OUT char *buf,
+                          IN size_t cap)
 {
     int64_t signed_value;
 
@@ -268,8 +295,8 @@ static void format_number(const sym_type *type, uint64_t raw, uint32_t bits, cha
     }
 }
 
-static void format_enum(const sym_module *module, const sym_type *type, uint64_t raw, char *buf,
-                        size_t cap)
+static void format_enum(IN const sym_module *module, IN const sym_type *type, IN uint64_t raw,
+                        OUT char *buf, IN size_t cap)
 {
     const sym_enumerator *enumerator;
     int64_t               number;
@@ -286,8 +313,8 @@ static void format_enum(const sym_module *module, const sym_type *type, uint64_t
     snprintf(buf, cap, "%" PRId64, number);
 }
 
-static void format_pointer(dbg_ctx *dbg, const sym_module *module, uint32_t target,
-                           uint64_t pointer, char *buf, size_t cap)
+static void format_pointer(IN OUT dbg_ctx *dbg, IN const sym_module *module, IN uint32_t target,
+                           IN uint64_t pointer, OUT char *buf, IN size_t cap)
 {
     char   symbol[160];
     size_t len;
@@ -301,7 +328,7 @@ static void format_pointer(dbg_ctx *dbg, const sym_module *module, uint32_t targ
         append_string(dbg, module, target, pointer, MAX_STRING_PREVIEW, buf, cap);
 }
 
-static void format_short(dbg_ctx *dbg, const value *val, char *buf, size_t cap)
+static void format_by_type(IN OUT dbg_ctx *dbg, IN const value *val, OUT char *buf, IN size_t cap)
 {
     const sym_type *type;
     uint64_t        raw;
@@ -369,15 +396,16 @@ static void format_short(dbg_ctx *dbg, const value *val, char *buf, size_t cap)
     }
 }
 
-static bool frame_gpr(const frame *frame_info, uint8_t index, uint64_t *out)
+static bool frame_gpr(IN const frame *frame_info, IN uint8_t index, OUT uint64_t *reg_value)
 {
     if (index >= UNWIND_GPRS || !(frame_info->known & (1u << index)))
         return false;
-    *out = frame_info->regs[index];
+    *reg_value = frame_info->regs[index];
     return true;
 }
 
-static bool frame_reg(dbg_ctx *dbg, const frame *frame_info, const reg_def *reg, uint64_t *out)
+static bool frame_reg(IN dbg_ctx *dbg, IN const frame *frame_info, IN const reg_def *reg,
+                      OUT uint64_t *reg_value)
 {
     uint8_t shift;
     uint8_t size;
@@ -387,18 +415,18 @@ static bool frame_reg(dbg_ctx *dbg, const frame *frame_info, const reg_def *reg,
     if (index < 0) {
         if (!frame_info->exact)
             return false;
-        *out = reg_get(&dbg->regs, reg);
+        *reg_value = reg_get(&dbg->regs, reg);
         return true;
     }
-    if (!frame_gpr(frame_info, (uint8_t)index, out))
+    if (!frame_gpr(frame_info, (uint8_t)index, reg_value))
         return false;
-    *out >>= shift;
+    *reg_value >>= shift;
     if (size < 8)
-        *out &= (1ull << (size * 8)) - 1;
+        *reg_value &= (1ull << (size * 8)) - 1;
     return true;
 }
 
-static void target_gprs(const dbg_ctx *dbg, uint64_t *regs, uint16_t *known)
+static void target_gprs(IN const dbg_ctx *dbg, OUT uint64_t *regs, OUT uint16_t *known)
 {
     const em_x86_core *core;
 
@@ -422,7 +450,7 @@ static void target_gprs(const dbg_ctx *dbg, uint64_t *regs, uint16_t *known)
     *known = 0xffff;
 }
 
-static const sym_cfa *symbol_cfa_rule(const frame *frame_info)
+static const sym_cfa *symbol_cfa_rule(IN const frame *frame_info)
 {
     const sym_cfa *rule;
     const sym_cfa *best;
@@ -441,48 +469,48 @@ static const sym_cfa *symbol_cfa_rule(const frame *frame_info)
     return best;
 }
 
-static void frame_setup(dbg_ctx *dbg, frame *out, uint64_t pc, const uint64_t *regs,
-                        uint16_t known, bool caller)
+static void frame_setup(IN OUT dbg_ctx *dbg, OUT frame *frame_info, IN uint64_t pc,
+                        IN const uint64_t *regs, IN uint16_t known, IN bool caller)
 {
     const sym_cfa *rule;
     unwind_result  result;
     uint64_t       base;
 
-    memset(out, 0, sizeof *out);
-    out->stopped = true;
-    out->exact = !caller;
-    out->pc = pc;
-    out->lookup = caller ? pc - 1 : pc;
-    memcpy(out->regs, regs, sizeof out->regs);
-    out->known = known;
-    out->sp = regs[UNWIND_GPR_SP];
-    out->module = sym_module_at(dbg, out->lookup);
-    if (out->module) {
-        out->rva = out->lookup - out->module->pub.base;
-        out->func = sym_func_in(out->module, out->lookup);
+    memset(frame_info, 0, sizeof *frame_info);
+    frame_info->stopped = true;
+    frame_info->exact = !caller;
+    frame_info->pc = pc;
+    frame_info->lookup = caller ? pc - 1 : pc;
+    memcpy(frame_info->regs, regs, sizeof frame_info->regs);
+    frame_info->known = known;
+    frame_info->sp = regs[UNWIND_GPR_SP];
+    frame_info->module = sym_module_at(dbg, frame_info->lookup);
+    if (frame_info->module) {
+        frame_info->rva = frame_info->lookup - frame_info->module->bias;
+        frame_info->func = sym_func_in(frame_info->module, frame_info->lookup);
     }
-    rule = symbol_cfa_rule(out);
-    if (rule && frame_reg(dbg, out, rule->reg, &base)) {
-        out->cfa = base + (uint64_t)rule->offset;
-        out->have_cfa = true;
+    rule = symbol_cfa_rule(frame_info);
+    if (rule && frame_reg(dbg, frame_info, rule->reg, &base)) {
+        frame_info->cfa = base + (uint64_t)rule->offset;
+        frame_info->have_cfa = true;
         return;
     }
-    if (!unwind_rule(dbg, out->pc, out->lookup, &result) ||
-        !frame_gpr(out, result.base, &base))
+    if (!unwind_rule(dbg, frame_info->pc, frame_info->lookup, &result) ||
+        !frame_gpr(frame_info, result.base, &base))
         return;
-    out->cfa = base + (uint64_t)result.offset;
-    out->have_cfa = true;
-    out->save_count = result.save_count;
-    memcpy(out->saves, result.saves, sizeof out->saves);
+    frame_info->cfa = base + (uint64_t)result.offset;
+    frame_info->have_cfa = true;
+    frame_info->save_count = result.save_count;
+    memcpy(frame_info->saves, result.saves, sizeof frame_info->saves);
 }
 
-static void frame_top(dbg_ctx *dbg, frame *out)
+static void frame_top(IN OUT dbg_ctx *dbg, OUT frame *frame_info)
 {
     uint64_t regs[UNWIND_GPRS];
     uint16_t known;
 
     target_gprs(dbg, regs, &known);
-    frame_setup(dbg, out, dbg_pc(dbg), regs, known, false);
+    frame_setup(dbg, frame_info, dbg_pc(dbg), regs, known, false);
 }
 
 typedef struct unwinder {
@@ -494,7 +522,7 @@ typedef struct unwinder {
     bool     done;
 } unwinder;
 
-static void unwind_start(dbg_ctx *dbg, unwinder *walk)
+static void unwind_start(IN dbg_ctx *dbg, IN OUT unwinder *walk)
 {
     walk->pc = dbg_pc(dbg);
     target_gprs(dbg, walk->regs, &walk->known);
@@ -503,15 +531,17 @@ static void unwind_start(dbg_ctx *dbg, unwinder *walk)
     walk->done = false;
 }
 
-static void caller_registers(dbg_ctx *dbg, const frame *callee, unwinder *walk)
+static void caller_registers(IN OUT dbg_ctx *dbg, IN const frame *callee, IN OUT unwinder *walk)
 {
     const unwind_save *save;
     uint64_t           base;
     uint64_t           value;
     uint32_t           index;
+    uint16_t           nonvolatile;
 
     memcpy(walk->regs, callee->regs, sizeof walk->regs);
-    walk->known = callee->known & NONVOLATILE_GPRS;
+    nonvolatile = callee->module && callee->module->sysv_abi ? SYSV_NONVOLATILE : NONVOLATILE_GPRS;
+    walk->known = callee->known & nonvolatile;
     walk->regs[UNWIND_GPR_SP] = callee->cfa;
     walk->known |= 1u << UNWIND_GPR_SP;
     for (index = 0; index < callee->save_count; index++) {
@@ -530,7 +560,8 @@ static void caller_registers(dbg_ctx *dbg, const frame *callee, unwinder *walk)
     }
 }
 
-static bool unwind_step(dbg_ctx *dbg, unwinder *walk, frame *frame_info, dbg_frame *stack_frame)
+static bool unwind_step(IN OUT dbg_ctx *dbg, IN OUT unwinder *walk, OUT frame *frame_info,
+                        OUT dbg_frame *stack_frame)
 {
     uint64_t return_addr;
 
@@ -560,11 +591,14 @@ static bool unwind_step(dbg_ctx *dbg, unwinder *walk, frame *frame_info, dbg_fra
     return true;
 }
 
-static bool frame_number(dbg_ctx *dbg, uint32_t number, frame *frame_info,
-                         dbg_frame *stack_frame)
+static bool frame_number(IN OUT dbg_ctx *dbg, IN uint32_t number, OUT frame *frame_info,
+                         OPT_OUT dbg_frame *stack_frame)
 {
-    unwinder walk;
+    unwinder  walk;
+    dbg_frame scratch;
 
+    if (!stack_frame)
+        stack_frame = &scratch;
     unwind_start(dbg, &walk);
     while (unwind_step(dbg, &walk, frame_info, stack_frame))
         if (stack_frame->number == number)
@@ -572,21 +606,18 @@ static bool frame_number(dbg_ctx *dbg, uint32_t number, frame *frame_info,
     return false;
 }
 
-static dbg_status frame_at_pc(dbg_ctx *dbg, frame *out)
+static void selected_frame(IN OUT dbg_ctx *dbg, OUT frame *frame_info)
 {
-    dbg_frame stack_frame;
-
-    memset(out, 0, sizeof *out);
+    memset(frame_info, 0, sizeof *frame_info);
     if (dbg->state != DBG_STATE_STOPPED || !dbg_regs(dbg))
-        return DBG_OK;
-    if (dbg->frame_index && frame_number(dbg, dbg->frame_index, out, &stack_frame))
-        return DBG_OK;
+        return;
+    if (dbg->frame_index && frame_number(dbg, dbg->frame_index, frame_info, NULL))
+        return;
     dbg->frame_index = 0;
-    frame_top(dbg, out);
-    return DBG_OK;
+    frame_top(dbg, frame_info);
 }
 
-bool sym_frame_cfa(dbg_ctx *dbg, uint64_t *cfa)
+bool sym_frame_cfa(IN OUT dbg_ctx *dbg, OUT uint64_t *cfa)
 {
     frame frame_info;
 
@@ -599,38 +630,37 @@ bool sym_frame_cfa(dbg_ctx *dbg, uint64_t *cfa)
     return true;
 }
 
-dbg_status dbg_set_frame(dbg_ctx *dbg, uint32_t number)
-{
-    frame     frame_info;
-    dbg_frame stack_frame;
-
-    if (dbg->state != DBG_STATE_STOPPED || !dbg_regs(dbg))
-        return DBG_E_RUNNING;
-    if (!frame_number(dbg, number, &frame_info, &stack_frame))
-        return DBG_E_BADARG;
-    dbg->frame_index = number;
-    return DBG_OK;
-}
-
-uint32_t dbg_get_frame(const dbg_ctx *dbg)
-{
-    return dbg->frame_index;
-}
-
-dbg_status dbg_frame_info(dbg_ctx *dbg, dbg_frame *out)
+dbg_status dbg_set_frame(IN OUT dbg_ctx *dbg, IN uint32_t number)
 {
     frame frame_info;
 
     if (dbg->state != DBG_STATE_STOPPED || !dbg_regs(dbg))
         return DBG_E_RUNNING;
-    if (frame_number(dbg, dbg->frame_index, &frame_info, out))
-        return DBG_OK;
-    dbg->frame_index = 0;
-    return frame_number(dbg, 0, &frame_info, out) ? DBG_OK : DBG_E_BADARG;
+    if (!frame_number(dbg, number, &frame_info, NULL))
+        return DBG_E_BADARG;
+    dbg->frame_index = number;
+    return DBG_OK;
 }
 
-static const sym_location *location_at(const sym_module *module, const sym_var *var,
-                                       uint64_t rva)
+uint32_t dbg_get_frame(IN const dbg_ctx *dbg)
+{
+    return dbg->frame_index;
+}
+
+dbg_status dbg_frame_info(IN OUT dbg_ctx *dbg, OUT dbg_frame *stack_frame)
+{
+    frame frame_info;
+
+    if (dbg->state != DBG_STATE_STOPPED || !dbg_regs(dbg))
+        return DBG_E_RUNNING;
+    if (frame_number(dbg, dbg->frame_index, &frame_info, stack_frame))
+        return DBG_OK;
+    dbg->frame_index = 0;
+    return frame_number(dbg, 0, &frame_info, stack_frame) ? DBG_OK : DBG_E_BADARG;
+}
+
+static const sym_location *location_at(IN const sym_module *module, IN const sym_var *var,
+                                       IN uint64_t rva)
 {
     const sym_location *location;
     const sym_location *fallback;
@@ -649,67 +679,138 @@ static const sym_location *location_at(const sym_module *module, const sym_var *
     return fallback;
 }
 
-static bool in_scope(const sym_var *var, uint64_t rva)
+static bool in_scope(IN const sym_var *var, IN uint64_t rva)
 {
     return (!var->scope_start && !var->scope_end) ||
            (rva >= var->scope_start && rva < var->scope_end);
 }
 
-static const char *var_value(dbg_ctx *dbg, const frame *frame_info, const sym_module *module,
-                             const sym_var *var, value *out)
+typedef struct expr_frame {
+    dbg_ctx     *dbg;
+    const frame *frame_info;
+} expr_frame;
+
+static bool expr_reg(IN void *user, IN const reg_def *reg, OUT uint64_t *reg_value)
+{
+    expr_frame *context;
+
+    context = user;
+    return frame_reg(context->dbg, context->frame_info, reg, reg_value);
+}
+
+static bool expr_cfa(IN void *user, OUT uint64_t *cfa)
+{
+    expr_frame *context;
+
+    context = user;
+    if (!context->frame_info->have_cfa)
+        return false;
+    *cfa = context->frame_info->cfa;
+    return true;
+}
+
+static bool expr_read(IN void *user, IN uint64_t addr, OUT void *buf, IN uint32_t len)
+{
+    expr_frame *context;
+
+    context = user;
+    return read_virtual(context->dbg, addr, buf, len) == DBG_OK;
+}
+
+static const char *expr_value(IN dbg_ctx *dbg, IN const frame *frame_info,
+                              IN const sym_module *module, IN const sym_location *location,
+                              OUT value *result)
+{
+    expr_frame      context;
+    sym_expr_env    env;
+    sym_expr_result evaluated;
+    const char     *problem;
+    uint64_t        size;
+
+    if (!frame_info->stopped)
+        return "registers are not available while the target runs";
+    if (location->offset < 0 || (uint64_t)location->offset >= module->expr_count)
+        return "not available at this address";
+    context.dbg = dbg;
+    context.frame_info = frame_info;
+    env.user = &context;
+    env.reg = expr_reg;
+    env.cfa = expr_cfa;
+    env.read = expr_read;
+    env.bias = module->bias;
+    problem = sym_expr_eval(module, &module->exprs[location->offset], &env, &evaluated);
+    if (problem)
+        return problem;
+    if (evaluated.kind == SYM_EXPR_MEMORY) {
+        result->kind = VALUE_MEMORY;
+        result->addr = evaluated.addr;
+        return NULL;
+    }
+    result->kind = VALUE_IMMEDIATE;
+    result->bits = evaluated.bits;
+    size = value_size(result);
+    if (size && size < 8)
+        result->bits &= (1ull << (size * 8)) - 1;
+    return NULL;
+}
+
+static const char *var_value(IN dbg_ctx *dbg, IN const frame *frame_info,
+                             IN const sym_module *module, IN const sym_var *var, OUT value *result)
 {
     const sym_location *location;
     uint64_t            size;
 
-    memset(out, 0, sizeof *out);
-    out->module = module;
-    out->type = var->type;
+    memset(result, 0, sizeof *result);
+    result->module = module;
+    result->type = var->type;
     location = location_at(module, var, frame_info->rva);
     if (!location || location->kind == SYM_LOC_NONE)
         return "not available at this address";
     switch (location->kind) {
         case SYM_LOC_ABSOLUTE:
-            out->kind = VALUE_MEMORY;
-            out->addr = module->pub.base + (uint64_t)location->offset;
+            result->kind = VALUE_MEMORY;
+            result->addr = module->bias + (uint64_t)location->offset;
             return NULL;
         case SYM_LOC_CFA:
             if (!frame_info->have_cfa)
                 return "the frame of this function is unknown";
-            out->kind = VALUE_MEMORY;
-            out->addr = frame_info->cfa + (uint64_t)location->offset;
+            result->kind = VALUE_MEMORY;
+            result->addr = frame_info->cfa + (uint64_t)location->offset;
             return NULL;
         case SYM_LOC_REG_RELATIVE:
             if (!frame_info->stopped)
                 return "registers are not available while the target runs";
-            if (!frame_reg(dbg, frame_info, location->reg, &out->addr))
+            if (!frame_reg(dbg, frame_info, location->reg, &result->addr))
                 return "its register is unknown in a caller frame";
-            out->kind = VALUE_MEMORY;
-            out->addr += (uint64_t)location->offset;
+            result->kind = VALUE_MEMORY;
+            result->addr += (uint64_t)location->offset;
             return NULL;
         case SYM_LOC_REGISTER:
             if (!frame_info->stopped)
                 return "registers are not available while the target runs";
-            if (!frame_reg(dbg, frame_info, location->reg, &out->bits))
+            if (!frame_reg(dbg, frame_info, location->reg, &result->bits))
                 return "in a register, unknown in a caller frame";
-            out->kind = VALUE_IMMEDIATE;
-            size = value_size(out);
+            result->kind = VALUE_IMMEDIATE;
+            size = value_size(result);
             if (size && size < 8)
-                out->bits &= (1ull << (size * 8)) - 1;
+                result->bits &= (1ull << (size * 8)) - 1;
             return NULL;
         case SYM_LOC_VALUE:
-            out->kind = VALUE_IMMEDIATE;
-            out->bits = (uint64_t)location->offset;
+            result->kind = VALUE_IMMEDIATE;
+            result->bits = (uint64_t)location->offset;
             return NULL;
+        case SYM_LOC_EXPR:
+            return expr_value(dbg, frame_info, module, location, result);
     }
     return "not available at this address";
 }
 
-static bool name_matches(const char *name, const char *text, size_t len)
+static bool name_matches(IN const char *name, IN const char *text, IN size_t len)
 {
     return strlen(name) == len && !memcmp(name, text, len);
 }
 
-static const sym_var *find_global(const sym_module *module, const char *name, size_t len)
+static const sym_var *find_global(IN const sym_module *module, IN const char *name, IN size_t len)
 {
     const sym_var *var;
     uint32_t       low;
@@ -735,7 +836,7 @@ static const sym_var *find_global(const sym_module *module, const char *name, si
     return NULL;
 }
 
-static bool module_matches(const sym_module *module, const char *name, size_t len)
+static bool module_matches(IN const sym_module *module, IN const char *name, IN size_t len)
 {
     size_t index;
 
@@ -747,7 +848,8 @@ static bool module_matches(const sym_module *module, const char *name, size_t le
     return true;
 }
 
-static dbg_status lookup(dx_parser *parser, const char *name, size_t len, value *out)
+static dbg_status lookup(IN OUT dx_parser *parser, IN const char *name, IN size_t len,
+                         OUT value *result)
 {
     const sym_module *module;
     const sym_var    *var;
@@ -760,16 +862,16 @@ static dbg_status lookup(dx_parser *parser, const char *name, size_t len, value 
     var = NULL;
     module = NULL;
     bang = memchr(name, '!', len);
-    if (!bang && parser->frame.func) {
-        for (index = 0; index < parser->frame.func->var_count && !var; index++) {
-            var = &parser->frame.module->vars[parser->frame.func->first_var + index];
-            if (!in_scope(var, parser->frame.rva) || !name_matches(var->name, name, len))
+    if (!bang && parser->frame->func) {
+        for (index = 0; index < parser->frame->func->var_count && !var; index++) {
+            var = &parser->frame->module->vars[parser->frame->func->first_var + index];
+            if (!in_scope(var, parser->frame->rva) || !name_matches(var->name, name, len))
                 var = NULL;
         }
-        module = parser->frame.module;
+        module = parser->frame->module;
     }
-    if (!var && !bang && parser->frame.module) {
-        module = parser->frame.module;
+    if (!var && !bang && parser->frame->module) {
+        module = parser->frame->module;
         var = find_global(module, name, len);
     }
     for (module_index = 0; !var && module_index < parser->dbg->module_count; module_index++) {
@@ -780,32 +882,34 @@ static dbg_status lookup(dx_parser *parser, const char *name, size_t len, value 
                    : find_global(module, name, len);
     }
     if (var) {
-        problem = var_value(parser->dbg, &parser->frame, module, var, out);
+        problem = var_value(parser->dbg, parser->frame, module, var, result);
         if (problem)
             return cmd_fail(parser->args, name, "'%.*s': %s", (int)len, name, problem);
         return DBG_OK;
     }
     reg = bang ? NULL : reg_find(name, len);
-    if (reg && parser->frame.stopped) {
-        memset(out, 0, sizeof *out);
-        out->kind = VALUE_IMMEDIATE;
-        out->bits = reg_get(&parser->dbg->regs, reg);
+    if (reg && parser->frame->stopped) {
+        memset(result, 0, sizeof *result);
+        result->kind = VALUE_IMMEDIATE;
+        if (!frame_reg(parser->dbg, parser->frame, reg, &result->bits))
+            return cmd_fail(parser->args, name, "'%.*s' is not known in this frame", (int)len,
+                            name);
         return DBG_OK;
     }
     return cmd_fail(parser->args, name, "unknown variable '%.*s'", (int)len, name);
 }
 
-static bool is_ident_start(char ch)
+static bool is_ident_start(IN char ch)
 {
     return isalpha((unsigned char)ch) || ch == '_';
 }
 
-static bool is_ident_char(char ch)
+static bool is_ident_char(IN char ch)
 {
     return isalnum((unsigned char)ch) || ch == '_';
 }
 
-static dbg_status parse_index(dx_parser *parser, uint64_t *out)
+static dbg_status parse_index(IN OUT dx_parser *parser, OUT uint64_t *element_index)
 {
     const char *start;
     char       *end;
@@ -814,8 +918,8 @@ static dbg_status parse_index(dx_parser *parser, uint64_t *out)
     start = parser->args->cursor;
     if (!isdigit((unsigned char)*start))
         return cmd_fail(parser->args, NULL, "expected an index");
-    *out = strtoull(start, &end, start[0] == '0' && (start[1] == 'x' || start[1] == 'X') ? 16
-                                                                                      : 10);
+    *element_index = strtoull(start, &end,
+                              start[0] == '0' && (start[1] == 'x' || start[1] == 'X') ? 16 : 10);
     parser->args->cursor = end;
     cmd_skip_ws(parser->args);
     if (*parser->args->cursor != ']')
@@ -824,17 +928,18 @@ static dbg_status parse_index(dx_parser *parser, uint64_t *out)
     return DBG_OK;
 }
 
-static dbg_status deref(dx_parser *parser, const char *at, const value *val, value *out)
+static dbg_status deref(IN OUT dx_parser *parser, IN const char *at, IN const value *val,
+                        OUT value *pointed)
 {
     const sym_type *type;
     uint64_t        pointer;
 
-    memset(out, 0, sizeof *out);
-    out->module = val->module;
-    out->kind = VALUE_MEMORY;
+    memset(pointed, 0, sizeof *pointed);
+    pointed->module = val->module;
+    pointed->kind = VALUE_MEMORY;
     if (val->address_of) {
-        out->type = val->type;
-        out->addr = val->bits;
+        pointed->type = val->type;
+        pointed->addr = val->bits;
         return DBG_OK;
     }
     type = real_type(val->module, val->type);
@@ -844,13 +949,13 @@ static dbg_status deref(dx_parser *parser, const char *at, const value *val, val
         return cmd_fail(parser->args, at, "cannot read the pointer");
     if (!pointer)
         return cmd_fail(parser->args, at, "NULL pointer");
-    out->type = type->target;
-    out->addr = pointer;
+    pointed->type = type->target;
+    pointed->addr = pointer;
     return DBG_OK;
 }
 
-static dbg_status member(dx_parser *parser, const char *at, const value *val, const char *name,
-                         size_t len, value *out)
+static dbg_status member(IN OUT dx_parser *parser, IN const char *at, IN const value *val,
+                         IN const char *name, IN size_t len, OUT value *field_value)
 {
     const sym_type   *type;
     const sym_member *field;
@@ -869,20 +974,20 @@ static dbg_status member(dx_parser *parser, const char *at, const value *val, co
         field = &val->module->members[type->first_member + index];
         if (!name_matches(field->name, name, len))
             continue;
-        memset(out, 0, sizeof *out);
-        out->module = val->module;
-        out->kind = VALUE_MEMORY;
-        out->type = field->type;
-        out->addr = val->addr + field->offset;
-        out->bit_offset = field->bit_offset;
-        out->bit_size = field->bit_size;
+        memset(field_value, 0, sizeof *field_value);
+        field_value->module = val->module;
+        field_value->kind = VALUE_MEMORY;
+        field_value->type = field->type;
+        field_value->addr = val->addr + field->offset;
+        field_value->bit_offset = field->bit_offset;
+        field_value->bit_size = field->bit_size;
         return DBG_OK;
     }
     return cmd_fail(parser->args, name, "no member '%.*s'", (int)len, name);
 }
 
-static dbg_status element(dx_parser *parser, const char *at, const value *val, uint64_t index,
-                          value *out)
+static dbg_status element(IN OUT dx_parser *parser, IN const char *at, IN const value *val,
+                          IN uint64_t index, OUT value *item)
 {
     const sym_type *type;
     uint64_t        base;
@@ -906,17 +1011,17 @@ static dbg_status element(dx_parser *parser, const char *at, const value *val, u
     size = type_size(val->module, target, 0);
     if (!size)
         return cmd_fail(parser->args, at, "the element size is unknown");
-    memset(out, 0, sizeof *out);
-    out->module = val->module;
-    out->kind = VALUE_MEMORY;
-    out->type = target;
-    out->addr = base + index * size;
+    memset(item, 0, sizeof *item);
+    item->module = val->module;
+    item->kind = VALUE_MEMORY;
+    item->type = target;
+    item->addr = base + index * size;
     return DBG_OK;
 }
 
-static dbg_status parse_unary(dx_parser *parser, value *out);
+static dbg_status parse_unary(IN OUT dx_parser *parser, OUT value *result);
 
-static dbg_status parse_primary(dx_parser *parser, value *out)
+static dbg_status parse_primary(IN OUT dx_parser *parser, OUT value *result)
 {
     const char *start;
     dbg_status  status;
@@ -925,7 +1030,7 @@ static dbg_status parse_primary(dx_parser *parser, value *out)
     start = parser->args->cursor;
     if (*start == '(') {
         parser->args->cursor++;
-        status = parse_unary(parser, out);
+        status = parse_unary(parser, result);
         if (status != DBG_OK)
             return status;
         cmd_skip_ws(parser->args);
@@ -943,10 +1048,10 @@ static dbg_status parse_primary(dx_parser *parser, value *out)
         while (is_ident_char(*parser->args->cursor))
             parser->args->cursor++;
     }
-    return lookup(parser, start, (size_t)(parser->args->cursor - start), out);
+    return lookup(parser, start, (size_t)(parser->args->cursor - start), result);
 }
 
-static dbg_status parse_postfix(dx_parser *parser, value *out)
+static dbg_status parse_postfix(IN OUT dx_parser *parser, OUT value *result)
 {
     value       inner;
     const char *at;
@@ -955,7 +1060,7 @@ static dbg_status parse_postfix(dx_parser *parser, value *out)
     bool        arrow;
     dbg_status  status;
 
-    status = parse_primary(parser, out);
+    status = parse_primary(parser, result);
     while (status == DBG_OK) {
         cmd_skip_ws(parser->args);
         at = parser->args->cursor;
@@ -964,7 +1069,7 @@ static dbg_status parse_postfix(dx_parser *parser, value *out)
             parser->args->cursor++;
             status = parse_index(parser, &index);
             if (status == DBG_OK)
-                status = element(parser, at, out, index, &inner);
+                status = element(parser, at, result, index, &inner);
         } else if (*at == '.' || arrow) {
             parser->args->cursor += arrow ? 2 : 1;
             cmd_skip_ws(parser->args);
@@ -973,22 +1078,22 @@ static dbg_status parse_postfix(dx_parser *parser, value *out)
                 parser->args->cursor++;
             if (parser->args->cursor == name)
                 return cmd_fail(parser->args, NULL, "expected a member name");
-            status = arrow ? deref(parser, at, out, &inner) : DBG_OK;
+            status = arrow ? deref(parser, at, result, &inner) : DBG_OK;
             if (status == DBG_OK && arrow)
-                *out = inner;
+                *result = inner;
             if (status == DBG_OK)
-                status = member(parser, at, out, name, (size_t)(parser->args->cursor - name),
+                status = member(parser, at, result, name, (size_t)(parser->args->cursor - name),
                                 &inner);
         } else {
             break;
         }
         if (status == DBG_OK)
-            *out = inner;
+            *result = inner;
     }
     return status;
 }
 
-static dbg_status parse_unary(dx_parser *parser, value *out)
+static dbg_status parse_unary(IN OUT dx_parser *parser, OUT value *result)
 {
     value       inner;
     const char *at;
@@ -997,72 +1102,71 @@ static dbg_status parse_unary(dx_parser *parser, value *out)
     cmd_skip_ws(parser->args);
     at = parser->args->cursor;
     if (*at != '*' && *at != '&')
-        return parse_postfix(parser, out);
+        return parse_postfix(parser, result);
     parser->args->cursor++;
     status = parse_unary(parser, &inner);
     if (status != DBG_OK)
         return status;
     if (*at == '*')
-        return deref(parser, at, &inner, out);
+        return deref(parser, at, &inner, result);
     if (inner.kind != VALUE_MEMORY || inner.bit_size || inner.address_of)
         return cmd_fail(parser->args, at, "has no address");
-    memset(out, 0, sizeof *out);
-    out->module = inner.module;
-    out->type = inner.type;
-    out->kind = VALUE_IMMEDIATE;
-    out->address_of = true;
-    out->bits = inner.addr;
+    memset(result, 0, sizeof *result);
+    result->module = inner.module;
+    result->type = inner.type;
+    result->kind = VALUE_IMMEDIATE;
+    result->address_of = true;
+    result->bits = inner.addr;
     return DBG_OK;
 }
 
-static dbg_status evaluate(dbg_ctx *dbg, cmd_args *args, value *out)
+static dbg_status evaluate_expression(IN OUT dbg_ctx *dbg, IN const frame *context,
+                                      IN OUT cmd_args *args, OUT value *result)
 {
     dx_parser  parser;
     dbg_status status;
 
     parser.dbg = dbg;
     parser.args = args;
-    status = frame_at_pc(dbg, &parser.frame);
-    if (status != DBG_OK)
-        return status;
-    status = parse_unary(&parser, out);
+    parser.frame = context;
+    status = parse_unary(&parser, result);
     if (status == DBG_OK && !cmd_at_end(args))
         status = cmd_fail(args, NULL, "unexpected '%s'", args->cursor);
     return status;
 }
 
-static void member_value(const value *val, const sym_member *field, value *out)
+static void member_value(IN const value *val, IN const sym_member *field, OUT value *field_value)
 {
-    memset(out, 0, sizeof *out);
-    out->module = val->module;
-    out->kind = VALUE_MEMORY;
-    out->type = field->type;
-    out->addr = val->addr + field->offset;
-    out->bit_offset = field->bit_offset;
-    out->bit_size = field->bit_size;
+    memset(field_value, 0, sizeof *field_value);
+    field_value->module = val->module;
+    field_value->kind = VALUE_MEMORY;
+    field_value->type = field->type;
+    field_value->addr = val->addr + field->offset;
+    field_value->bit_offset = field->bit_offset;
+    field_value->bit_size = field->bit_size;
 }
 
-static void element_value(const value *val, uint32_t target, uint64_t size, uint32_t index,
-                          value *out)
+static void element_value(IN const value *val, IN uint32_t target, IN uint64_t size,
+                          IN uint32_t index, OUT value *item)
 {
-    memset(out, 0, sizeof *out);
-    out->module = val->module;
-    out->kind = VALUE_MEMORY;
-    out->type = target;
-    out->addr = val->addr + index * size;
+    memset(item, 0, sizeof *item);
+    item->module = val->module;
+    item->kind = VALUE_MEMORY;
+    item->type = target;
+    item->addr = val->addr + index * size;
 }
 
-static dbg_status pointee(dbg_ctx *dbg, const value *val, value *out)
+static dbg_status pointee(IN OUT dbg_ctx *dbg, IN const value *val, OUT value *pointed)
 {
     const sym_type *type;
     uint64_t        pointer;
 
-    memset(out, 0, sizeof *out);
-    out->module = val->module;
-    out->kind = VALUE_MEMORY;
+    memset(pointed, 0, sizeof *pointed);
+    pointed->module = val->module;
+    pointed->kind = VALUE_MEMORY;
     if (val->address_of) {
-        out->type = val->type;
-        out->addr = val->bits;
+        pointed->type = val->type;
+        pointed->addr = val->bits;
         return DBG_OK;
     }
     type = real_type(val->module, val->type);
@@ -1072,12 +1176,12 @@ static dbg_status pointee(dbg_ctx *dbg, const value *val, value *out)
         return DBG_E_FAULT;
     if (!pointer)
         return DBG_E_FAULT;
-    out->type = type->target;
-    out->addr = pointer;
+    pointed->type = type->target;
+    pointed->addr = pointer;
     return DBG_OK;
 }
 
-static bool value_expandable(const value *val)
+static bool value_expandable(IN const value *val)
 {
     const sym_type *type;
     const sym_type *target;
@@ -1101,7 +1205,7 @@ static bool value_expandable(const value *val)
     }
 }
 
-static void print_members(dbg_ctx *dbg, const value *val, const sym_type *type)
+static void print_members(IN OUT dbg_ctx *dbg, IN const value *val, IN const sym_type *type)
 {
     const sym_member *field;
     value             child;
@@ -1112,13 +1216,13 @@ static void print_members(dbg_ctx *dbg, const value *val, const sym_type *type)
     for (index = 0; index < type->member_count; index++) {
         field = &val->module->members[type->first_member + index];
         member_value(val, field, &child);
-        format_short(dbg, &child, text, sizeof text);
+        format_by_type(dbg, &child, text, sizeof text);
         type_name(val->module, field->type, type_text, sizeof type_text, 0);
         dbg_out(dbg, DBG_OUT_NORMAL, "    %-24s : %-28s %s\n", field->name, text, type_text);
     }
 }
 
-static void print_elements(dbg_ctx *dbg, const value *val, const sym_type *type)
+static void print_elements(IN OUT dbg_ctx *dbg, IN const value *val, IN const sym_type *type)
 {
     value    child;
     char     text[VALUE_TEXT];
@@ -1128,14 +1232,14 @@ static void print_elements(dbg_ctx *dbg, const value *val, const sym_type *type)
     size = type_size(val->module, type->target, 0);
     for (index = 0; index < type->count && index < MAX_ELEMENTS_SHOWN && size; index++) {
         element_value(val, type->target, size, index, &child);
-        format_short(dbg, &child, text, sizeof text);
+        format_by_type(dbg, &child, text, sizeof text);
         dbg_out(dbg, DBG_OUT_NORMAL, "    [%u] : %s\n", index, text);
     }
     if (type->count > MAX_ELEMENTS_SHOWN)
         dbg_out(dbg, DBG_OUT_NORMAL, "    ... %u more\n", type->count - MAX_ELEMENTS_SHOWN);
 }
 
-static void print_expanded(dbg_ctx *dbg, const value *val)
+static void print_children(IN OUT dbg_ctx *dbg, IN const value *val)
 {
     const sym_type *type;
     value           target;
@@ -1156,8 +1260,11 @@ static void print_expanded(dbg_ctx *dbg, const value *val)
         print_elements(dbg, val, type);
 }
 
-dbg_status value_dx(dbg_ctx *dbg, cmd_args *args)
+
+
+dbg_status value_dx(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args)
 {
+    frame      frame_info;
     value      val;
     char       text[VALUE_TEXT];
     char       type_text[TYPE_TEXT];
@@ -1165,21 +1272,22 @@ dbg_status value_dx(dbg_ctx *dbg, cmd_args *args)
 
     if (cmd_at_end(args))
         return cmd_fail(args, NULL, "expected an expression, like ctx->Field");
-    status = evaluate(dbg, args, &val);
+    selected_frame(dbg, &frame_info);
+    status = evaluate_expression(dbg, &frame_info, args, &val);
     if (status != DBG_OK)
         return status;
-    value_type_name(&val, type_text, sizeof type_text);
-    format_short(dbg, &val, text, sizeof text);
+    type_by_value(&val, type_text, sizeof type_text);
+    format_by_type(dbg, &val, text, sizeof text);
     if (val.kind == VALUE_MEMORY)
         dbg_out(dbg, DBG_OUT_NORMAL, "(%s) %s  @ 0x%016" PRIx64 "\n", type_text, text, val.addr);
     else
         dbg_out(dbg, DBG_OUT_NORMAL, "(%s) %s\n", type_text, text);
-    print_expanded(dbg, &val);
+    print_children(dbg, &val);
     return DBG_OK;
 }
 
-static dbg_status frame_vars(dbg_ctx *dbg, const frame *frame_info, bool params_only,
-                             dbg_local_fn fn, void *user)
+static dbg_status frame_vars(IN OUT dbg_ctx *dbg, IN const frame *frame_info, IN bool params_only,
+                             IN dbg_local_fn fn, IN void *user)
 {
     const sym_var *var;
     value          val;
@@ -1201,7 +1309,7 @@ static dbg_status frame_vars(dbg_ctx *dbg, const frame *frame_info, bool params_
         if (problem)
             snprintf(text, sizeof text, "<%s>", problem);
         else
-            format_short(dbg, &val, text, sizeof text);
+            format_by_type(dbg, &val, text, sizeof text);
         type_name(frame_info->module, var->type, type_text, sizeof type_text, 0);
         local.expandable = !problem && value_expandable(&val);
         local.is_param = (var->flags & SYM_VAR_PARAM) != 0;
@@ -1213,33 +1321,30 @@ static dbg_status frame_vars(dbg_ctx *dbg, const frame *frame_info, bool params_
     return DBG_OK;
 }
 
-dbg_status dbg_locals(dbg_ctx *dbg, dbg_local_fn fn, void *user)
+dbg_status dbg_locals(IN OUT dbg_ctx *dbg, IN dbg_local_fn fn, IN void *user)
 {
-    frame      frame_info;
-    dbg_status status;
+    frame frame_info;
 
-    status = frame_at_pc(dbg, &frame_info);
-    if (status != DBG_OK)
-        return status;
+    selected_frame(dbg, &frame_info);
     if (!frame_info.stopped)
         return DBG_E_RUNNING;
     return frame_vars(dbg, &frame_info, false, fn, user);
 }
 
-dbg_status dbg_frame_params(dbg_ctx *dbg, const dbg_frame *stack_frame, dbg_local_fn fn,
-                            void *user)
+dbg_status dbg_frame_params(IN OUT dbg_ctx *dbg, IN const dbg_frame *stack_frame,
+                            IN dbg_local_fn fn, IN void *user)
 {
-    frame     frame_info;
-    dbg_frame found;
+    frame frame_info;
 
     if (dbg->state != DBG_STATE_STOPPED || !dbg_regs(dbg))
         return DBG_E_RUNNING;
-    if (!frame_number(dbg, stack_frame->number, &frame_info, &found))
+    if (!frame_number(dbg, stack_frame->number, &frame_info, NULL))
         return DBG_E_BADARG;
     return frame_vars(dbg, &frame_info, true, fn, user);
 }
 
-dbg_status dbg_stack_walk(dbg_ctx *dbg, uint32_t max_frames, dbg_frame_fn fn, void *user)
+dbg_status dbg_stack_walk(IN OUT dbg_ctx *dbg, IN uint32_t max_frames, IN dbg_frame_fn fn,
+                          IN void *user)
 {
     unwinder  walk;
     frame     frame_info;
@@ -1254,13 +1359,13 @@ dbg_status dbg_stack_walk(dbg_ctx *dbg, uint32_t max_frames, dbg_frame_fn fn, vo
     return DBG_OK;
 }
 
-static void print_local(void *user, const dbg_local *local)
+static void print_local(IN void *user, IN const dbg_local *local)
 {
     dbg_out((dbg_ctx *)user, DBG_OUT_NORMAL, "  %-5s %-24s %-20s = %s\n",
             local->is_param ? "param" : "local", local->type, local->name, local->value);
 }
 
-dbg_status value_dv(dbg_ctx *dbg)
+dbg_status value_dv(IN OUT dbg_ctx *dbg)
 {
     char       name[NAME_TEXT];
     dbg_status status;
@@ -1275,9 +1380,10 @@ dbg_status value_dv(dbg_ctx *dbg)
     return status;
 }
 
-static dbg_status evaluate_text(dbg_ctx *dbg, const char *expr, value *val, char *error,
-                                size_t error_cap)
+static dbg_status evaluate_text(IN OUT dbg_ctx *dbg, IN const char *expr, OUT value *val,
+                                OUT char *error, IN size_t error_cap)
 {
+    frame      frame_info;
     cmd_args   args;
     dbg_status status;
 
@@ -1285,35 +1391,36 @@ static dbg_status evaluate_text(dbg_ctx *dbg, const char *expr, value *val, char
     args.cursor = expr;
     args.err_at = NULL;
     args.err[0] = '\0';
-    status = evaluate(dbg, &args, val);
+    selected_frame(dbg, &frame_info);
+    status = evaluate_expression(dbg, &frame_info, &args, val);
     if (status != DBG_OK)
         snprintf(error, error_cap, "%s", args.err[0] ? args.err : dbg_status_str(status));
     return status;
 }
 
-dbg_status dbg_eval(dbg_ctx *dbg, const char *expr, dbg_eval_result *out)
+dbg_status dbg_eval(IN OUT dbg_ctx *dbg, IN const char *expr, OUT dbg_eval_result *result)
 {
     value      val;
     dbg_status status;
 
-    memset(out, 0, sizeof *out);
-    status = evaluate_text(dbg, expr, &val, out->value, sizeof out->value);
+    memset(result, 0, sizeof *result);
+    status = evaluate_text(dbg, expr, &val, result->value, sizeof result->value);
     if (status != DBG_OK)
         return status;
-    value_type_name(&val, out->type, sizeof out->type);
-    format_short(dbg, &val, out->value, sizeof out->value);
-    out->expandable = value_expandable(&val);
+    type_by_value(&val, result->type, sizeof result->type);
+    format_by_type(dbg, &val, result->value, sizeof result->value);
+    result->expandable = value_expandable(&val);
     return DBG_OK;
 }
 
-static void emit_child(dbg_ctx *dbg, const value *child, const char *name, const char *expr,
-                       dbg_eval_child_fn fn, void *user)
+static void emit_child(IN OUT dbg_ctx *dbg, IN const value *child, IN const char *name,
+                       IN const char *expr, IN dbg_eval_child_fn fn, IN void *user)
 {
     dbg_eval_child  entry;
     dbg_eval_result result;
 
-    value_type_name(child, result.type, sizeof result.type);
-    format_short(dbg, child, result.value, sizeof result.value);
+    type_by_value(child, result.type, sizeof result.type);
+    format_by_type(dbg, child, result.value, sizeof result.value);
     result.expandable = value_expandable(child);
     entry.name = name;
     entry.expr = expr;
@@ -1321,8 +1428,8 @@ static void emit_child(dbg_ctx *dbg, const value *child, const char *name, const
     fn(user, &entry);
 }
 
-static void emit_members(dbg_ctx *dbg, const value *val, const char *base, const char *access,
-                         dbg_eval_child_fn fn, void *user)
+static void emit_members(IN OUT dbg_ctx *dbg, IN const value *val, IN const char *base,
+                         IN const char *access, IN dbg_eval_child_fn fn, IN void *user)
 {
     const sym_type   *type;
     const sym_member *field;
@@ -1339,8 +1446,8 @@ static void emit_members(dbg_ctx *dbg, const value *val, const char *base, const
     }
 }
 
-static void emit_elements(dbg_ctx *dbg, const value *val, const char *base,
-                          dbg_eval_child_fn fn, void *user)
+static void emit_elements(IN OUT dbg_ctx *dbg, IN const value *val, IN const char *base,
+                          IN dbg_eval_child_fn fn, IN void *user)
 {
     const sym_type *type;
     value           child;
@@ -1359,7 +1466,8 @@ static void emit_elements(dbg_ctx *dbg, const value *val, const char *base,
     }
 }
 
-dbg_status dbg_eval_children(dbg_ctx *dbg, const char *expr, dbg_eval_child_fn fn, void *user)
+dbg_status dbg_eval_children(IN OUT dbg_ctx *dbg, IN const char *expr, IN dbg_eval_child_fn fn,
+                             IN void *user)
 {
     const sym_type *type;
     value           val;

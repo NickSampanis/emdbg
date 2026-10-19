@@ -7,7 +7,7 @@
 #define BUILD_FNV_PRIME   0x01000193u
 #define BUILD_NO_SLOT     UINT32_MAX
 
-static uint32_t hash_text(const char *text, size_t len)
+static uint32_t hash_text(IN const char *text, IN size_t len)
 {
     uint32_t hash;
     size_t   index;
@@ -20,7 +20,8 @@ static uint32_t hash_text(const char *text, size_t len)
     return hash;
 }
 
-static bool grow(sym_builder *builder, void **array, uint32_t *cap, uint32_t count, size_t size)
+static bool grow(IN OUT sym_builder *builder, IN OUT void **array, IN OUT uint32_t *cap,
+                 IN uint32_t count, IN size_t size)
 {
     void    *grown;
     uint32_t capacity;
@@ -38,7 +39,7 @@ static bool grow(sym_builder *builder, void **array, uint32_t *cap, uint32_t cou
     return true;
 }
 
-static bool rehash(sym_builder *builder)
+static bool rehash(IN OUT sym_builder *builder)
 {
     uint32_t *slots;
     uint32_t  capacity;
@@ -70,7 +71,7 @@ static bool rehash(sym_builder *builder)
     return true;
 }
 
-void symbuild_init(sym_builder *builder, sym_module *module)
+void symbuild_init(OUT sym_builder *builder, IN sym_module *module)
 {
     build_type none;
 
@@ -82,7 +83,7 @@ void symbuild_init(sym_builder *builder, sym_module *module)
     symbuild_type(builder, &none);
 }
 
-uint32_t symbuild_string(sym_builder *builder, const char *text, size_t len)
+uint32_t symbuild_string(IN OUT sym_builder *builder, IN const char *text, IN size_t len)
 {
     char    *grown;
     uint32_t slot;
@@ -125,8 +126,8 @@ uint32_t symbuild_string(sym_builder *builder, const char *text, size_t len)
     return offset;
 }
 
-uint32_t symbuild_func(sym_builder *builder, uint64_t start, uint64_t end, const char *name,
-                       size_t len)
+uint32_t symbuild_func(IN OUT sym_builder *builder, IN uint64_t start, IN uint64_t end,
+                       IN const char *name, IN size_t len)
 {
     build_func *func;
 
@@ -144,7 +145,8 @@ uint32_t symbuild_func(sym_builder *builder, uint64_t start, uint64_t end, const
     return builder->func_count++;
 }
 
-void symbuild_func_vars(sym_builder *builder, uint32_t func, uint32_t first, uint32_t count)
+void symbuild_func_vars(IN OUT sym_builder *builder, IN uint32_t func, IN uint32_t first,
+                        IN uint32_t count)
 {
     if (func >= builder->func_count)
         return;
@@ -152,7 +154,7 @@ void symbuild_func_vars(sym_builder *builder, uint32_t func, uint32_t first, uin
     builder->funcs[func].var_count = count;
 }
 
-uint32_t symbuild_type(sym_builder *builder, const build_type *type)
+uint32_t symbuild_type(IN OUT sym_builder *builder, IN const build_type *type)
 {
     if (builder->status != DBG_OK ||
         !grow(builder, (void **)&builder->types, &builder->type_cap, builder->type_count,
@@ -162,13 +164,13 @@ uint32_t symbuild_type(sym_builder *builder, const build_type *type)
     return builder->type_count++;
 }
 
-void symbuild_type_set(sym_builder *builder, uint32_t index, const build_type *type)
+void symbuild_type_set(IN OUT sym_builder *builder, IN uint32_t index, IN const build_type *type)
 {
     if (index && index < builder->type_count)
         builder->types[index] = *type;
 }
 
-uint32_t symbuild_member(sym_builder *builder, const build_member *member)
+uint32_t symbuild_member(IN OUT sym_builder *builder, IN const build_member *member)
 {
     if (builder->status != DBG_OK ||
         !grow(builder, (void **)&builder->members, &builder->member_cap, builder->member_count,
@@ -178,7 +180,7 @@ uint32_t symbuild_member(sym_builder *builder, const build_member *member)
     return builder->member_count++;
 }
 
-uint32_t symbuild_enum(sym_builder *builder, const build_enum *value)
+uint32_t symbuild_enum(IN OUT sym_builder *builder, IN const build_enum *value)
 {
     if (builder->status != DBG_OK ||
         !grow(builder, (void **)&builder->enums, &builder->enum_cap, builder->enum_count,
@@ -188,7 +190,7 @@ uint32_t symbuild_enum(sym_builder *builder, const build_enum *value)
     return builder->enum_count++;
 }
 
-uint32_t symbuild_location(sym_builder *builder, const sym_location *location)
+uint32_t symbuild_location(IN OUT sym_builder *builder, IN const sym_location *location)
 {
     if (builder->status != DBG_OK ||
         !grow(builder, (void **)&builder->locations, &builder->location_cap,
@@ -198,7 +200,7 @@ uint32_t symbuild_location(sym_builder *builder, const sym_location *location)
     return builder->location_count++;
 }
 
-uint32_t symbuild_var(sym_builder *builder, bool global, const build_var *var)
+uint32_t symbuild_var(IN OUT sym_builder *builder, IN bool global, IN const build_var *var)
 {
     build_var **array;
     uint32_t   *count;
@@ -213,7 +215,37 @@ uint32_t symbuild_var(sym_builder *builder, bool global, const build_var *var)
     return (*count)++;
 }
 
-uint32_t symbuild_file(sym_builder *builder, const char *path, size_t len)
+uint32_t symbuild_expr(IN OUT sym_builder *builder, IN const uint8_t *code, IN uint32_t len,
+                       IN const sym_expr *info)
+{
+    uint8_t *grown;
+    uint32_t capacity;
+
+    if (builder->status != DBG_OK || len > UINT32_MAX - builder->expr_bytes_len ||
+        !grow(builder, (void **)&builder->exprs, &builder->expr_cap, builder->expr_count,
+              sizeof *builder->exprs))
+        return UINT32_MAX;
+    if (builder->expr_bytes_len + len > builder->expr_bytes_cap) {
+        capacity = builder->expr_bytes_cap ? builder->expr_bytes_cap : 4096;
+        while (capacity < builder->expr_bytes_len + len)
+            capacity *= 2;
+        grown = realloc(builder->expr_bytes, capacity);
+        if (!grown) {
+            builder->status = DBG_E_NOMEM;
+            return UINT32_MAX;
+        }
+        builder->expr_bytes = grown;
+        builder->expr_bytes_cap = capacity;
+    }
+    memcpy(builder->expr_bytes + builder->expr_bytes_len, code, len);
+    builder->exprs[builder->expr_count] = *info;
+    builder->exprs[builder->expr_count].offset = builder->expr_bytes_len;
+    builder->exprs[builder->expr_count].len = len;
+    builder->expr_bytes_len += len;
+    return builder->expr_count++;
+}
+
+uint32_t symbuild_file(IN OUT sym_builder *builder, IN const char *path, IN size_t len)
 {
     uint32_t offset;
     uint32_t index;
@@ -231,8 +263,8 @@ uint32_t symbuild_file(sym_builder *builder, const char *path, size_t len)
     return builder->file_count++;
 }
 
-void symbuild_line(sym_builder *builder, uint64_t start, uint64_t end, uint32_t line,
-                   uint32_t file)
+void symbuild_line(IN OUT sym_builder *builder, IN uint64_t start, IN uint64_t end,
+                   IN uint32_t line, IN uint32_t file)
 {
     sym_line *entry;
 
@@ -247,7 +279,7 @@ void symbuild_line(sym_builder *builder, uint64_t start, uint64_t end, uint32_t 
     entry->file = file;
 }
 
-static int compare_build_funcs(const void *left, const void *right)
+static int compare_build_funcs(IN const void *left, IN const void *right)
 {
     const build_func *left_func;
     const build_func *right_func;
@@ -263,7 +295,7 @@ static int compare_build_funcs(const void *left, const void *right)
     return 0;
 }
 
-static uint32_t merge_funcs(sym_builder *builder)
+static uint32_t merge_funcs(IN OUT sym_builder *builder)
 {
     build_func *funcs;
     uint32_t    count;
@@ -288,7 +320,7 @@ static uint32_t merge_funcs(sym_builder *builder)
     return count;
 }
 
-static int compare_lines(const void *left, const void *right)
+static int compare_lines(IN const void *left, IN const void *right)
 {
     const sym_line *left_line;
     const sym_line *right_line;
@@ -300,7 +332,7 @@ static int compare_lines(const void *left, const void *right)
     return left_line->start < right_line->start ? -1 : 1;
 }
 
-static void clip_lines(sym_builder *builder)
+static void clip_lines(IN OUT sym_builder *builder)
 {
     sym_line *lines;
     uint32_t  count;
@@ -318,7 +350,7 @@ static void clip_lines(sym_builder *builder)
     builder->line_count = count;
 }
 
-static dbg_status finish_types(sym_builder *builder, sym_module *module)
+static dbg_status finish_types(IN sym_builder *builder, IN OUT sym_module *module)
 {
     const build_type *type;
     uint32_t          index;
@@ -359,7 +391,8 @@ static dbg_status finish_types(sym_builder *builder, sym_module *module)
     return DBG_OK;
 }
 
-static sym_var *convert_vars(const sym_builder *builder, const build_var *vars, uint32_t count)
+static sym_var *convert_vars(IN const sym_builder *builder, IN const build_var *vars,
+                             IN uint32_t count)
 {
     sym_var *out;
     uint32_t index;
@@ -379,7 +412,7 @@ static sym_var *convert_vars(const sym_builder *builder, const build_var *vars, 
     return out;
 }
 
-static dbg_status finish_vars(sym_builder *builder, sym_module *module)
+static dbg_status finish_vars(IN OUT sym_builder *builder, IN OUT sym_module *module)
 {
     module->vars = convert_vars(builder, builder->vars, builder->var_count);
     module->globals = convert_vars(builder, builder->globals, builder->global_count);
@@ -393,7 +426,7 @@ static dbg_status finish_vars(sym_builder *builder, sym_module *module)
     return DBG_OK;
 }
 
-dbg_status symbuild_finish(sym_builder *builder)
+dbg_status symbuild_finish(IN OUT sym_builder *builder)
 {
     sym_module *module;
     uint32_t    count;
@@ -438,11 +471,16 @@ dbg_status symbuild_finish(sym_builder *builder)
     module->lines = builder->lines;
     module->pub.line_count = builder->line_count;
     builder->lines = NULL;
+    module->expr_bytes = builder->expr_bytes;
+    module->exprs = builder->exprs;
+    module->expr_count = builder->expr_count;
+    builder->expr_bytes = NULL;
+    builder->exprs = NULL;
     symbuild_free(builder);
     return DBG_OK;
 }
 
-void symbuild_free(sym_builder *builder)
+void symbuild_free(IN OUT sym_builder *builder)
 {
     free(builder->strings);
     free(builder->slots);
@@ -455,6 +493,10 @@ void symbuild_free(sym_builder *builder)
     free(builder->vars);
     free(builder->globals);
     free(builder->locations);
+    free(builder->expr_bytes);
+    free(builder->exprs);
+    builder->expr_bytes = NULL;
+    builder->exprs = NULL;
     builder->strings = NULL;
     builder->slots = NULL;
     builder->funcs = NULL;

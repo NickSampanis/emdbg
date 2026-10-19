@@ -1,5 +1,6 @@
 #include "dbg.h"
 #include "disasm.h"
+#include "elf.h"
 #include "image.h"
 #include "plat.h"
 
@@ -22,12 +23,22 @@
 #define RECORD_READ        0x400u
 #define NOTES_READ         0x1000u
 #define DEBUG_ENTRIES_READ (16u * 28u)
+#define LINKED_CHECK_BYTES  64u
+#define LINKED_MIN_COMPARED 16u
 
 typedef struct image_search {
     const image_header *header;
     dbg_image          *out;
     const char         *dir;
 } image_search;
+
+typedef struct linked_search {
+    dbg_ctx    *dbg;
+    const char *dir;
+    uint64_t    addr;
+    uint8_t     space;
+    dbg_image  *image;
+} linked_search;
 
 typedef struct find_state {
     dbg_ctx            *dbg;
@@ -42,8 +53,8 @@ typedef struct find_state {
     dbg_status          status;
 } find_state;
 
-static void walk_dirs(dbg_ctx *dbg, const char *dirs, char *dir_text, plat_dir_fn fn,
-                      void *user)
+static void walk_dirs(IN dbg_ctx *dbg, IN const char *dirs, OUT char *dir_text, IN plat_dir_fn fn,
+                      IN void *user)
 {
     const char *dir;
     const char *dir_end;
@@ -65,7 +76,7 @@ static void walk_dirs(dbg_ctx *dbg, const char *dirs, char *dir_text, plat_dir_f
     }
 }
 
-static bool has_extension(const char *name, const char *extension)
+static bool has_extension(IN const char *name, IN const char *extension)
 {
     size_t name_len;
     size_t extension_len;
@@ -82,7 +93,7 @@ static bool has_extension(const char *name, const char *extension)
     return true;
 }
 
-static void add_match(find_state *state, const char *path, const image_match *found)
+static void add_match(IN OUT find_state *state, IN const char *path, IN const image_match *found)
 {
     dbg_find_match *match;
 
@@ -93,12 +104,14 @@ static void add_match(find_state *state, const char *path, const image_match *fo
     snprintf(match->file, sizeof match->file, "%s", path);
     match->offset = found->offset;
     match->rva = found->rva;
-    match->base = state->addr - found->rva;
-    match->is_pe = found->alignment != 0;
-    match->aligned = !match->is_pe || match->base % found->alignment == 0;
+    match->vaddr = found->vaddr;
+    match->base = state->addr - found->vaddr;
+    match->is_pe = found->format == DBG_IMAGE_PE;
+    match->is_elf = found->format == DBG_IMAGE_ELF;
+    match->aligned = !found->alignment || match->base % found->alignment == 0;
 }
 
-static void search_file(void *user, const char *name)
+static void search_file(IN OUT void *user, IN const char *name)
 {
     find_state *state;
     image_match found[FIND_FILE_MATCHES];
@@ -128,7 +141,7 @@ static void search_file(void *user, const char *name)
         add_match(state, path, &found[index]);
 }
 
-static uint32_t usable_count(const uint8_t *wildcard, uint32_t len)
+static uint32_t usable_count(IN const uint8_t *wildcard, IN uint32_t len)
 {
     uint32_t usable;
     uint32_t index;
@@ -139,7 +152,7 @@ static uint32_t usable_count(const uint8_t *wildcard, uint32_t len)
     return usable;
 }
 
-static uint32_t distinct_usable(const byte_pattern *pattern)
+static uint32_t distinct_usable(IN const byte_pattern *pattern)
 {
     bool     seen[256];
     uint32_t distinct;
@@ -157,8 +170,8 @@ static uint32_t distinct_usable(const byte_pattern *pattern)
     return distinct;
 }
 
-static bool good_window(const uint8_t *span, const uint8_t *wildcard, uint32_t len,
-                        uint32_t usable)
+static bool good_window(IN const uint8_t *span, IN const uint8_t *wildcard, IN uint32_t len,
+                        IN uint32_t usable)
 {
     byte_pattern pattern;
 
@@ -168,8 +181,8 @@ static bool good_window(const uint8_t *span, const uint8_t *wildcard, uint32_t l
     return usable * 4 >= len * 3 && distinct_usable(&pattern) >= FIND_GOOD_DISTINCT;
 }
 
-static uint32_t pick_window(const uint8_t *span, const uint8_t *wildcard, const uint8_t *starts,
-                            uint32_t span_len, uint32_t len)
+static uint32_t pick_window(IN const uint8_t *span, IN const uint8_t *wildcard,
+                            IN const uint8_t *starts, IN uint32_t span_len, IN uint32_t len)
 {
     byte_pattern pattern;
     uint32_t     offset;
@@ -198,16 +211,16 @@ static uint32_t pick_window(const uint8_t *span, const uint8_t *wildcard, const 
     return best;
 }
 
-static void normalize_extension(const char *extension, char *out, size_t cap)
+static void normalize_extension(IN const char *extension, OUT char *normalized, IN size_t cap)
 {
     while (*extension == '*')
         extension++;
-    snprintf(out, cap, "%s%s", *extension == '.' ? "" : ".", extension);
+    snprintf(normalized, cap, "%s%s", *extension == '.' ? "" : ".", extension);
 }
 
-dbg_status dbg_find(dbg_ctx *dbg, uint64_t addr, uint32_t len, const char *extension,
-                    const char *dirs, dbg_find_match *matches, int max, int *count,
-                    int *files_searched)
+dbg_status dbg_find(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint32_t len,
+                    IN const char *extension, OPT_IN const char *dirs, OUT dbg_find_match *matches,
+                    IN int max, OUT int *count, OUT int *files_searched)
 {
     find_state   state;
     byte_pattern pattern;
@@ -286,17 +299,17 @@ dbg_status dbg_find(dbg_ctx *dbg, uint64_t addr, uint32_t len, const char *exten
     return state.status;
 }
 
-static bool header_magic(const uint8_t *bytes)
+static bool header_magic(IN const uint8_t *bytes)
 {
     return !memcmp(bytes, "MZ", 2) || !memcmp(bytes, "VZ", 2) || !memcmp(bytes, "\x7f" "ELF", 4);
 }
 
-static bool read_failed(dbg_status status)
+static bool read_failed(IN dbg_status status)
 {
     return status != DBG_OK && status != DBG_E_FAULT && status != DBG_E_PARTIAL;
 }
 
-static void module_name_from(const char *path, char *name, size_t cap)
+static void module_name_from(IN const char *path, OUT char *name, IN size_t cap)
 {
     const char *start;
     const char *cursor;
@@ -315,8 +328,8 @@ static void module_name_from(const char *path, char *name, size_t cap)
     name[len] = '\0';
 }
 
-static uint32_t read_codeview(dbg_ctx *dbg, uint8_t space, uint64_t base,
-                              const image_header *header, uint8_t *record, uint32_t cap)
+static uint32_t read_codeview(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t base,
+                              IN const image_header *header, OUT uint8_t *record, IN uint32_t cap)
 {
     uint8_t  entries[DEBUG_ENTRIES_READ];
     uint32_t entries_len;
@@ -342,18 +355,18 @@ static uint32_t read_codeview(dbg_ctx *dbg, uint8_t space, uint64_t base,
     return done;
 }
 
-static void read_debug_name(dbg_ctx *dbg, uint8_t space, const image_header *header,
-                            dbg_image *out)
+static void read_debug_name(IN OUT dbg_ctx *dbg, IN uint8_t space, IN const image_header *header,
+                            IN OUT dbg_image *image)
 {
     uint8_t  record[RECORD_READ];
     uint32_t size;
 
-    size = read_codeview(dbg, space, out->base, header, record, sizeof record);
-    if (image_codeview_path(record, size, out->debug_path, sizeof out->debug_path))
-        module_name_from(out->debug_path, out->name, sizeof out->name);
+    size = read_codeview(dbg, space, image->base, header, record, sizeof record);
+    if (image_codeview_path(record, size, image->debug_path, sizeof image->debug_path))
+        module_name_from(image->debug_path, image->name, sizeof image->name);
 }
 
-bool image_pdb_id(dbg_ctx *dbg, uint64_t base, uint8_t *guid, uint32_t *age)
+bool image_pdb_id(IN OUT dbg_ctx *dbg, IN uint64_t base, OUT uint8_t *guid, OUT uint32_t *age)
 {
     image_header header;
     uint8_t      data[HEADER_READ];
@@ -378,8 +391,8 @@ bool image_pdb_id(dbg_ctx *dbg, uint64_t base, uint8_t *guid, uint32_t *age)
     return true;
 }
 
-static void read_build_id(dbg_ctx *dbg, uint8_t space, const image_header *header,
-                          dbg_image *out)
+static void read_build_id(IN OUT dbg_ctx *dbg, IN uint8_t space, IN const image_header *header,
+                          IN OUT dbg_image *image)
 {
     uint8_t  notes[NOTES_READ];
     uint32_t index;
@@ -390,16 +403,16 @@ static void read_build_id(dbg_ctx *dbg, uint8_t space, const image_header *heade
         len = header->note_size[index] < sizeof notes ? (uint32_t)header->note_size[index]
                                                       : (uint32_t)sizeof notes;
         done = 0;
-        if (read_failed(dbg_read_mem(dbg, space, out->base + header->note_vaddr[index], notes,
+        if (read_failed(dbg_read_mem(dbg, space, image->base + header->note_vaddr[index], notes,
                                      len, &done)))
             return;
-        if (image_build_id(notes, done, out->build_id, sizeof out->build_id,
-                           &out->build_id_len))
+        if (image_build_id(notes, done, image->build_id, sizeof image->build_id,
+                           &image->build_id_len))
             return;
     }
 }
 
-static void match_file(void *user, const char *name)
+static void match_file(IN OUT void *user, IN const char *name)
 {
     image_search *search;
     image_header  header;
@@ -424,8 +437,8 @@ static void match_file(void *user, const char *name)
     snprintf(search->out->file, sizeof search->out->file, "%s", path);
 }
 
-static bool try_header(dbg_ctx *dbg, uint8_t space, uint64_t header_addr, uint64_t addr,
-                       bool identify, dbg_image *out)
+static bool try_header(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t header_addr,
+                       IN uint64_t addr, IN bool identify, IN OUT dbg_image *image)
 {
     image_header header;
     image_search search;
@@ -438,29 +451,34 @@ static bool try_header(dbg_ctx *dbg, uint8_t space, uint64_t header_addr, uint64
         return false;
     if (done < 4 || !image_parse_header(data, done, &header) || header_addr < header.base_delta)
         return false;
-    out->format = header.format;
-    out->header = header_addr;
-    out->base = header_addr - header.base_delta;
-    out->size = header.size;
-    out->contains = addr >= out->base && addr - out->base < out->size;
-    if (!out->contains || !identify)
+    image->format = header.format;
+    image->header = header_addr;
+    image->base = header_addr - header.base_delta;
+    image->bias = image->base - header.link_base;
+    image->size = header.size;
+    image->contains = addr >= image->base && addr - image->base < image->size;
+    if (!image->contains || !identify)
         return true;
     if (header.format == DBG_IMAGE_ELF)
-        read_build_id(dbg, space, &header, out);
+        read_build_id(dbg, space, &header, image);
     else
-        read_debug_name(dbg, space, &header, out);
-    if (!out->name[0] && *dbg_get_exe_path(dbg)) {
+        read_debug_name(dbg, space, &header, image);
+    if (!image->name[0]) {
         search.header = &header;
-        search.out = out;
+        search.out = image;
         search.dir = dir_text;
-        walk_dirs(dbg, dbg_get_exe_path(dbg), dir_text, match_file, &search);
-        if (out->file[0])
-            module_name_from(out->file, out->name, sizeof out->name);
+        if (*dbg_get_exe_path(dbg))
+            walk_dirs(dbg, dbg_get_exe_path(dbg), dir_text, match_file, &search);
+        if (!image->file[0] && *dbg_get_sym_path(dbg))
+            walk_dirs(dbg, dbg_get_sym_path(dbg), dir_text, match_file, &search);
+        if (image->file[0])
+            module_name_from(image->file, image->name, sizeof image->name);
     }
     return true;
 }
 
-static bool page_has_magic(dbg_ctx *dbg, uint8_t space, uint64_t page, bool *readable)
+static bool page_has_magic(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t page,
+                           OUT bool *readable)
 {
     uint8_t  probe[4];
     uint32_t done;
@@ -474,7 +492,8 @@ static bool page_has_magic(dbg_ctx *dbg, uint8_t space, uint64_t page, bool *rea
     return header_magic(probe);
 }
 
-static dbg_status walk_image(dbg_ctx *dbg, uint64_t addr, bool identify, dbg_image *out)
+static dbg_status walk_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN bool identify,
+                             OUT dbg_image *image)
 {
     uint8_t   *chunk;
     uint64_t   top;
@@ -489,7 +508,7 @@ static dbg_status walk_image(dbg_ctx *dbg, uint64_t addr, bool identify, dbg_ima
     bool       found;
     dbg_status status;
 
-    memset(out, 0, sizeof *out);
+    memset(image, 0, sizeof *image);
     if (dbg->state == DBG_STATE_DISCONNECTED)
         return DBG_E_DISCONNECTED;
     chunk = malloc(WALK_CHUNK);
@@ -498,7 +517,7 @@ static dbg_status walk_image(dbg_ctx *dbg, uint64_t addr, bool identify, dbg_ima
     space = paging_enabled(dbg) ? EM_SPACE_VIRT : EM_SPACE_PHYS;
     top = addr & ~(uint64_t)(WALK_PAGE - 1);
     floor = top >= WALK_LIMIT ? top - WALK_LIMIT : 0;
-    out->lowest = top;
+    image->lowest = top;
     found = false;
     readable = true;
     for (;;) {
@@ -517,8 +536,8 @@ static dbg_status walk_image(dbg_ctx *dbg, uint64_t addr, bool identify, dbg_ima
                 magic = page_has_magic(dbg, space, candidate, &readable);
             if (!readable)
                 break;
-            out->lowest = candidate;
-            if (magic && try_header(dbg, space, candidate, addr, identify, out)) {
+            image->lowest = candidate;
+            if (magic && try_header(dbg, space, candidate, addr, identify, image)) {
                 found = true;
                 break;
             }
@@ -531,16 +550,113 @@ static dbg_status walk_image(dbg_ctx *dbg, uint64_t addr, bool identify, dbg_ima
     }
     free(chunk);
     if (!found)
-        out->format = DBG_IMAGE_NONE;
+        image->format = DBG_IMAGE_NONE;
     return DBG_OK;
 }
 
-dbg_status dbg_find_image(dbg_ctx *dbg, uint64_t addr, dbg_image *out)
+static bool linked_bytes_match(IN OUT dbg_ctx *dbg, IN const elf_file *elf,
+                               IN const elf_section *section, IN const uint8_t *relocated,
+                               IN uint8_t space, IN uint64_t addr)
 {
-    return walk_image(dbg, addr, true, out);
+    uint8_t  memory[LINKED_CHECK_BYTES];
+    uint64_t offset;
+    uint64_t available;
+    uint32_t len;
+    uint32_t done;
+    uint32_t index;
+    uint32_t compared;
+
+    done = 0;
+    compared = 0;
+    if (!elf_vaddr_offset(elf, addr, &offset, &available))
+        return false;
+    if (available > section->addr + section->size - addr)
+        available = section->addr + section->size - addr;
+    len = available < LINKED_CHECK_BYTES ? (uint32_t)available : LINKED_CHECK_BYTES;
+    if (read_failed(dbg_read_mem(dbg, space, addr, memory, len, &done)) || done < len)
+        return false;
+    for (index = 0; index < len; index++) {
+        if (relocated[offset + index])
+            continue;
+        if (memory[index] != elf->data[offset + index])
+            return false;
+        compared++;
+    }
+    return compared >= LINKED_MIN_COMPARED;
 }
 
-bool image_locate(dbg_ctx *dbg, uint64_t addr, uint64_t *base)
+static void match_linked_file(IN OUT void *user, IN const char *name)
+{
+    linked_search     *search;
+    const elf_section *section;
+    elf_file           elf;
+    uint8_t           *data;
+    uint8_t           *relocated;
+    uint64_t           start;
+    uint64_t           end;
+    size_t             size;
+    char               path[DBG_FIND_PATH];
+
+    search = user;
+    size = 0;
+    relocated = NULL;
+    if (search->image->linked || (!has_extension(name, ".elf") && !has_extension(name, ".debug")))
+        return;
+    if (snprintf(path, sizeof path, "%s/%s", search->dir, name) >= (int)sizeof path)
+        return;
+    data = sym_read_file(path, &size);
+    if (!data)
+        return;
+    if (elf_open(data, size, &elf) == DBG_OK) {
+        section = elf.type == ELF_ET_EXEC ? elf_code_section_at(&elf, search->addr) : NULL;
+        if (section && elf_mark_relocated(&elf, &relocated) == DBG_OK &&
+            linked_bytes_match(search->dbg, &elf, section, relocated, search->space, search->addr) &&
+            elf_code_span(&elf, &start, &end)) {
+            memset(search->image, 0, sizeof *search->image);
+            search->image->format = DBG_IMAGE_ELF;
+            search->image->contains = true;
+            search->image->linked = true;
+            search->image->base = start;
+            search->image->header = start;
+            search->image->size = end - start;
+            search->image->lowest = start;
+            snprintf(search->image->file, sizeof search->image->file, "%s", path);
+            module_name_from(path, search->image->name, sizeof search->image->name);
+        }
+        free(relocated);
+        elf_close(&elf);
+    }
+    free(data);
+}
+
+static void find_linked_elf(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN OUT dbg_image *image)
+{
+    linked_search search;
+    char          dir_text[DBG_FIND_PATH];
+
+    memset(&search, 0, sizeof search);
+    search.dbg = dbg;
+    search.dir = dir_text;
+    search.addr = addr;
+    search.space = paging_enabled(dbg) ? EM_SPACE_VIRT : EM_SPACE_PHYS;
+    search.image = image;
+    if (*dbg_get_sym_path(dbg))
+        walk_dirs(dbg, dbg_get_sym_path(dbg), dir_text, match_linked_file, &search);
+    if (!image->linked && *dbg_get_exe_path(dbg))
+        walk_dirs(dbg, dbg_get_exe_path(dbg), dir_text, match_linked_file, &search);
+}
+
+dbg_status dbg_find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_image *image)
+{
+    dbg_status status;
+
+    status = walk_image(dbg, addr, true, image);
+    if (status == DBG_OK && (image->format == DBG_IMAGE_NONE || !image->contains))
+        find_linked_elf(dbg, addr, image);
+    return status;
+}
+
+bool image_locate(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT uint64_t *base)
 {
     dbg_image image;
 

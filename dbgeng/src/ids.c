@@ -31,38 +31,38 @@ typedef struct ids_reader {
     size_t         strings_size;
 } ids_reader;
 
-static uint16_t read_u16(const uint8_t *bytes)
+static uint16_t read_u16(IN const uint8_t *bytes)
 {
     return (uint16_t)(bytes[0] | bytes[1] << 8);
 }
 
-static uint32_t read_u32(const uint8_t *bytes)
+static uint32_t read_u32(IN const uint8_t *bytes)
 {
     return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 |
            (uint32_t)bytes[3] << 24;
 }
 
-static uint64_t read_u64(const uint8_t *bytes)
+static uint64_t read_u64(IN const uint8_t *bytes)
 {
     return (uint64_t)read_u32(bytes) | (uint64_t)read_u32(bytes + 4) << 32;
 }
 
-static void *alloc_array(uint64_t count, size_t size)
+static void *alloc_array(IN uint64_t count, IN size_t size)
 {
     if (count > SIZE_MAX / size)
         return NULL;
     return calloc(count ? (size_t)count : 1, size);
 }
 
-static dbg_status corrupt(const ids_reader *reader, const char *what)
+static dbg_status corrupt(IN const ids_reader *reader, IN const char *what)
 {
     dbg_out(reader->dbg, DBG_OUT_ERROR, "%s: corrupt .ids file (%s)\n",
             reader->module->symbol_file, what);
     return DBG_E_BADARG;
 }
 
-static dbg_status find_section(const ids_reader *reader, const char *tag, uint32_t min_entry,
-                               ids_section *out)
+static dbg_status find_section(IN const ids_reader *reader, IN const char *tag,
+                               IN uint32_t min_entry, OUT ids_section *section)
 {
     const uint8_t *entry;
     uint64_t       offset;
@@ -71,7 +71,7 @@ static dbg_status find_section(const ids_reader *reader, const char *tag, uint32
     uint32_t       count;
     uint32_t       index;
 
-    memset(out, 0, sizeof *out);
+    memset(section, 0, sizeof *section);
     count = read_u32(reader->data + 8);
     for (index = 0; index < count; index++) {
         entry = reader->data + IDS_HEADER_SIZE + index * IDS_DIRECTORY_ENTRY;
@@ -83,27 +83,27 @@ static dbg_status find_section(const ids_reader *reader, const char *tag, uint32
         if (offset > reader->size || size > reader->size - offset || entry_size < min_entry ||
             size % entry_size)
             return corrupt(reader, tag);
-        out->data = reader->data + offset;
-        out->entry_size = entry_size;
-        out->count = size / entry_size;
+        section->data = reader->data + offset;
+        section->entry_size = entry_size;
+        section->count = size / entry_size;
         return DBG_OK;
     }
     return DBG_OK;
 }
 
-static const uint8_t *record_at(const ids_section *section, uint64_t index)
+static const uint8_t *record_at(IN const ids_section *section, IN uint64_t index)
 {
     return section->data + index * section->entry_size;
 }
 
-static const char *string_at(const ids_reader *reader, uint32_t offset)
+static const char *string_at(IN const ids_reader *reader, IN uint32_t offset)
 {
     if (offset >= reader->strings_size)
         return "";
     return reader->module->strings + offset;
 }
 
-static const struct reg_def *register_at(const ids_reader *reader, uint32_t offset)
+static const struct reg_def *register_at(IN const ids_reader *reader, IN uint32_t offset)
 {
     const char *name;
 
@@ -113,12 +113,12 @@ static const struct reg_def *register_at(const ids_reader *reader, uint32_t offs
     return reg_find(name, strlen(name));
 }
 
-static bool range_ok(uint32_t first, uint32_t count, uint64_t total)
+static bool range_ok(IN uint32_t first, IN uint32_t count, IN uint64_t total)
 {
     return first <= total && count <= total - first;
 }
 
-static dbg_status read_strings(ids_reader *reader)
+static dbg_status read_strings(IN OUT ids_reader *reader)
 {
     ids_section section;
     dbg_status  status;
@@ -136,7 +136,7 @@ static dbg_status read_strings(ids_reader *reader)
     return DBG_OK;
 }
 
-static dbg_status read_files(ids_reader *reader)
+static dbg_status read_files(IN OUT ids_reader *reader)
 {
     ids_section section;
     sym_module *module;
@@ -162,7 +162,7 @@ static dbg_status read_files(ids_reader *reader)
     return DBG_OK;
 }
 
-static dbg_status read_types(ids_reader *reader)
+static dbg_status read_types(IN OUT ids_reader *reader)
 {
     ids_section    types;
     ids_section    members;
@@ -233,7 +233,7 @@ static dbg_status read_types(ids_reader *reader)
     return DBG_OK;
 }
 
-static dbg_status read_locations(ids_reader *reader)
+static dbg_status read_locations(IN OUT ids_reader *reader)
 {
     ids_section    section;
     sym_module    *module;
@@ -267,7 +267,8 @@ static dbg_status read_locations(ids_reader *reader)
     return DBG_OK;
 }
 
-static dbg_status read_vars(ids_reader *reader, const char *tag, sym_var **out, uint32_t *count)
+static dbg_status read_vars(IN ids_reader *reader, IN const char *tag, OUT sym_var **vars,
+                            OUT uint32_t *count)
 {
     ids_section    section;
     sym_module    *module;
@@ -282,13 +283,13 @@ static dbg_status read_vars(ids_reader *reader, const char *tag, sym_var **out, 
         return status;
     if (section.count > UINT32_MAX)
         return corrupt(reader, "too many variables");
-    *out = alloc_array(section.count, sizeof **out);
-    if (!*out)
+    *vars = alloc_array(section.count, sizeof **vars);
+    if (!*vars)
         return DBG_E_NOMEM;
     *count = (uint32_t)section.count;
     for (index = 0; index < section.count; index++) {
         record = record_at(&section, index);
-        var = &(*out)[index];
+        var = &(*vars)[index];
         var->name = string_at(reader, read_u32(record));
         var->type = read_u32(record + 4);
         var->flags = read_u32(record + 8);
@@ -306,7 +307,7 @@ static dbg_status read_vars(ids_reader *reader, const char *tag, sym_var **out, 
     return DBG_OK;
 }
 
-static dbg_status read_cfas(ids_reader *reader)
+static dbg_status read_cfas(IN OUT ids_reader *reader)
 {
     ids_section    section;
     sym_module    *module;
@@ -333,7 +334,7 @@ static dbg_status read_cfas(ids_reader *reader)
     return DBG_OK;
 }
 
-static dbg_status read_funcs(ids_reader *reader)
+static dbg_status read_funcs(IN OUT ids_reader *reader)
 {
     ids_section    section;
     sym_module    *module;
@@ -381,7 +382,7 @@ static dbg_status read_funcs(ids_reader *reader)
     return DBG_OK;
 }
 
-static dbg_status read_lines(ids_reader *reader)
+static dbg_status read_lines(IN OUT ids_reader *reader)
 {
     ids_section    section;
     sym_module    *module;
@@ -420,7 +421,8 @@ static dbg_status read_lines(ids_reader *reader)
     return DBG_OK;
 }
 
-dbg_status ids_parse_v2(dbg_ctx *dbg, sym_module *module, const uint8_t *data, size_t size)
+dbg_status ids_parse_v2(IN dbg_ctx *dbg, IN OUT sym_module *module, IN const uint8_t *data,
+                        IN size_t size)
 {
     ids_reader reader;
     uint32_t   section_count;

@@ -88,7 +88,38 @@ typedef enum sym_loc_kind {
     SYM_LOC_REG_RELATIVE,
     SYM_LOC_REGISTER,
     SYM_LOC_VALUE,
+    SYM_LOC_EXPR,
 } sym_loc_kind;
+
+typedef struct sym_expr {
+    uint32_t              offset;
+    uint32_t              len;
+    uint8_t               addr_size;
+    uint8_t               frame_kind;
+    bool                  big_endian;
+    uint16_t              machine;
+    const struct reg_def *frame_reg;
+    int64_t               frame_offset;
+} sym_expr;
+
+typedef struct sym_expr_env {
+    void *user;
+    bool (*reg)(IN void *user, IN const struct reg_def *reg, OUT uint64_t *value);
+    bool (*cfa)(IN void *user, OUT uint64_t *cfa);
+    bool (*read)(IN void *user, IN uint64_t addr, OUT void *buf, IN uint32_t len);
+    uint64_t bias;
+} sym_expr_env;
+
+typedef enum sym_expr_kind {
+    SYM_EXPR_MEMORY,
+    SYM_EXPR_VALUE,
+} sym_expr_kind;
+
+typedef struct sym_expr_result {
+    uint8_t  kind;
+    uint64_t addr;
+    uint64_t bits;
+} sym_expr_result;
 
 enum {
     SYM_VAR_PARAM  = 1 << 0,
@@ -142,6 +173,7 @@ typedef struct sym_file {
 
 typedef struct sym_module {
     dbg_module       pub;
+    uint64_t         bias;
     char            *name;
     char            *symbol_file;
     char            *names;
@@ -167,6 +199,12 @@ typedef struct sym_module {
     uint8_t          pdb_guid[16];
     uint32_t         pdb_age;
     bool             has_pdb_id;
+    bool             is_elf;
+    bool             sysv_abi;
+    struct cfi_table *cfi;
+    uint8_t         *expr_bytes;
+    sym_expr        *exprs;
+    uint32_t         expr_count;
 } sym_module;
 
 typedef struct build_func {
@@ -247,6 +285,12 @@ typedef struct sym_builder {
     sym_location *locations;
     uint32_t      location_count;
     uint32_t      location_cap;
+    uint8_t      *expr_bytes;
+    uint32_t      expr_bytes_len;
+    uint32_t      expr_bytes_cap;
+    sym_expr     *exprs;
+    uint32_t      expr_count;
+    uint32_t      expr_cap;
 } sym_builder;
 
 #define UNWIND_NO_IMAGE_SLOTS 16
@@ -343,6 +387,11 @@ struct dbg_ctx {
     uint32_t      lifted_id;
     bool          stop_landed;
     bool          force_soft_bp;
+
+    dbg_snap     *snaps;
+    int           snap_count;
+    int           snap_cap;
+    uint32_t      next_snap_id;
     uint64_t      step_out_sp;
     uint32_t      frame_index;
     bool          temp_hit;
@@ -371,88 +420,103 @@ struct dbg_ctx {
     bool          have_next_unasm;
 };
 
-void       dbg_out(dbg_ctx *dbg, dbg_out_kind kind, const char *fmt, ...);
+void       dbg_out(IN dbg_ctx *dbg, IN dbg_out_kind kind, IN const char *fmt, ...);
 
-dbg_status dbg_put_regs(dbg_ctx *dbg, uint32_t block);
+dbg_status dbg_put_regs(IN OUT dbg_ctx *dbg, IN uint32_t block);
 
-dbg_status mem_read_raw(dbg_ctx *dbg, uint8_t space, uint64_t addr, void *buf, uint32_t len,
-                        uint32_t *done);
-dbg_status mem_write_raw(dbg_ctx *dbg, uint8_t space, uint64_t addr, const void *buf,
-                         uint32_t len);
-dbg_status regs_put_raw(dbg_ctx *dbg, uint32_t block);
+dbg_status mem_read_raw(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t addr, OUT void *buf,
+                        IN uint32_t len, OPT_OUT uint32_t *done);
+dbg_status mem_write_raw(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t addr,
+                         IN const void *buf, IN uint32_t len);
+dbg_status regs_put_raw(IN OUT dbg_ctx *dbg, IN uint32_t block);
 
-dbg_status step_raw(dbg_ctx *dbg);
-dbg_status resume_raw(dbg_ctx *dbg);
+dbg_status step_raw(IN OUT dbg_ctx *dbg);
+dbg_status resume_raw(IN OUT dbg_ctx *dbg);
 
-dbg_status dbg_finish(dbg_ctx *dbg, dbg_status status);
+dbg_status dbg_finish(IN OUT dbg_ctx *dbg, IN dbg_status status);
 
-dbg_status bp_plant(dbg_ctx *dbg, bp_entry *entry);
-dbg_status bp_unplant(dbg_ctx *dbg, bp_entry *entry);
+dbg_status bp_plant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry);
+dbg_status bp_unplant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry);
 
-bp_entry  *bp_exec_at(dbg_ctx *dbg, uint64_t addr);
-bp_entry  *bp_by_id(dbg_ctx *dbg, uint32_t id);
+bp_entry  *bp_exec_at(IN dbg_ctx *dbg, IN uint64_t addr);
+bp_entry  *bp_by_id(IN dbg_ctx *dbg, IN uint32_t id);
 
-void       bp_hide(const dbg_ctx *dbg, uint64_t addr, uint8_t *buf, uint32_t len);
-void       bp_mask_write(dbg_ctx *dbg, uint64_t addr, uint8_t *buf, uint32_t len);
+void       bp_hide(IN const dbg_ctx *dbg, IN uint64_t addr, IN OUT uint8_t *buf, IN uint32_t len);
+void       bp_mask_write(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN OUT uint8_t *buf,
+                         IN uint32_t len);
 
-void       bp_plant_pending(dbg_ctx *dbg);
-void       bp_unplant_all(dbg_ctx *dbg);
-void       bp_forget_planted(dbg_ctx *dbg);
+void       bp_plant_pending(IN OUT dbg_ctx *dbg);
+void       bp_unplant_all(IN OUT dbg_ctx *dbg);
+void       bp_forget_planted(IN OUT dbg_ctx *dbg);
 
-bool       bp_on_stop(dbg_ctx *dbg);
-dbg_status bp_step_out_resume(dbg_ctx *dbg);
-void       bp_step_out_abort(dbg_ctx *dbg);
+bool       bp_on_stop(IN OUT dbg_ctx *dbg);
+dbg_status bp_step_out_resume(IN OUT dbg_ctx *dbg);
+void       bp_step_out_abort(IN OUT dbg_ctx *dbg);
 
-dbg_status bp_step_off(dbg_ctx *dbg, bool *stepped);
+dbg_status bp_step_off(IN OUT dbg_ctx *dbg, OUT bool *stepped);
 
-void       sym_free_all(dbg_ctx *dbg);
+void       sym_free_all(IN OUT dbg_ctx *dbg);
 
-bool       paging_enabled(const dbg_ctx *dbg);
+bool       paging_enabled(IN const dbg_ctx *dbg);
 
-uint8_t   *sym_read_file(const char *path, size_t *size);
+uint8_t   *sym_read_file(IN const char *path, OUT size_t *size);
 
-dbg_status ids_parse_v2(dbg_ctx *dbg, sym_module *module, const uint8_t *data, size_t size);
-dbg_status pdb_parse(dbg_ctx *dbg, sym_module *module, const uint8_t *data, size_t size);
-bool       image_pdb_id(dbg_ctx *dbg, uint64_t base, uint8_t *guid, uint32_t *age);
-bool       image_locate(dbg_ctx *dbg, uint64_t addr, uint64_t *base);
+dbg_status ids_parse_v2(IN dbg_ctx *dbg, IN OUT sym_module *module, IN const uint8_t *data,
+                        IN size_t size);
+dbg_status pdb_parse(IN dbg_ctx *dbg, IN OUT sym_module *module, IN const uint8_t *data,
+                     IN size_t size);
+bool       image_pdb_id(IN OUT dbg_ctx *dbg, IN uint64_t base, OUT uint8_t *guid,
+                        OUT uint32_t *age);
+bool       image_locate(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT uint64_t *base);
 
-bool       unwind_rule(dbg_ctx *dbg, uint64_t pc, uint64_t lookup, unwind_result *out);
-int        unwind_gpr(const char *name, uint8_t *shift, uint8_t *size);
-void       unwind_forget(dbg_ctx *dbg);
+bool       unwind_rule(IN OUT dbg_ctx *dbg, IN uint64_t pc, IN uint64_t lookup,
+                       OUT unwind_result *rule);
+int        unwind_gpr(IN const char *name, OUT uint8_t *shift, OUT uint8_t *size);
+bool       cfi_unwind_rule(IN const sym_module *module, IN uint64_t lookup,
+                           OUT unwind_result *rule, OUT bool *covered);
+void       cfi_free(IN OUT struct cfi_table *table);
+void       unwind_forget(IN OUT dbg_ctx *dbg);
+void       snap_forget(IN OUT dbg_ctx *dbg);
 
-void       symbuild_init(sym_builder *builder, sym_module *module);
-uint32_t   symbuild_string(sym_builder *builder, const char *text, size_t len);
-uint32_t   symbuild_func(sym_builder *builder, uint64_t start, uint64_t end, const char *name,
-                         size_t len);
-void       symbuild_func_vars(sym_builder *builder, uint32_t func, uint32_t first,
-                              uint32_t count);
-uint32_t   symbuild_type(sym_builder *builder, const build_type *type);
-void       symbuild_type_set(sym_builder *builder, uint32_t index, const build_type *type);
-uint32_t   symbuild_member(sym_builder *builder, const build_member *member);
-uint32_t   symbuild_enum(sym_builder *builder, const build_enum *value);
-uint32_t   symbuild_location(sym_builder *builder, const sym_location *location);
-uint32_t   symbuild_var(sym_builder *builder, bool global, const build_var *var);
-uint32_t   symbuild_file(sym_builder *builder, const char *path, size_t len);
-void       symbuild_line(sym_builder *builder, uint64_t start, uint64_t end, uint32_t line,
-                         uint32_t file);
-dbg_status symbuild_finish(sym_builder *builder);
-void       symbuild_free(sym_builder *builder);
+void       symbuild_init(OUT sym_builder *builder, IN sym_module *module);
+uint32_t   symbuild_string(IN OUT sym_builder *builder, IN const char *text, IN size_t len);
+uint32_t   symbuild_func(IN OUT sym_builder *builder, IN uint64_t start, IN uint64_t end,
+                         IN const char *name, IN size_t len);
+void       symbuild_func_vars(IN OUT sym_builder *builder, IN uint32_t func, IN uint32_t first,
+                              IN uint32_t count);
+uint32_t   symbuild_type(IN OUT sym_builder *builder, IN const build_type *type);
+void       symbuild_type_set(IN OUT sym_builder *builder, IN uint32_t index,
+                             IN const build_type *type);
+uint32_t   symbuild_member(IN OUT sym_builder *builder, IN const build_member *member);
+uint32_t   symbuild_enum(IN OUT sym_builder *builder, IN const build_enum *value);
+uint32_t   symbuild_location(IN OUT sym_builder *builder, IN const sym_location *location);
+uint32_t   symbuild_var(IN OUT sym_builder *builder, IN bool global, IN const build_var *var);
+uint32_t   symbuild_file(IN OUT sym_builder *builder, IN const char *path, IN size_t len);
+uint32_t   symbuild_expr(IN OUT sym_builder *builder, IN const uint8_t *code, IN uint32_t len,
+                         IN const sym_expr *info);
+const char *sym_expr_eval(IN const sym_module *module, IN const sym_expr *expr,
+                          IN const sym_expr_env *env, OUT sym_expr_result *result);
+void       symbuild_line(IN OUT sym_builder *builder, IN uint64_t start, IN uint64_t end,
+                         IN uint32_t line, IN uint32_t file);
+dbg_status symbuild_finish(IN OUT sym_builder *builder);
+void       symbuild_free(IN OUT sym_builder *builder);
 
-bool            sym_frame_cfa(dbg_ctx *dbg, uint64_t *cfa);
-bool            sym_line_at(dbg_ctx *dbg, uint64_t addr, sym_line_info *out);
-uint64_t        sym_func_start(dbg_ctx *dbg, uint64_t addr);
+bool            sym_frame_cfa(IN OUT dbg_ctx *dbg, OUT uint64_t *cfa);
+bool            sym_line_at(IN dbg_ctx *dbg, IN uint64_t addr, OUT sym_line_info *line_info);
+uint64_t        sym_func_start(IN dbg_ctx *dbg, IN uint64_t addr);
 
-void            dbg_emit(dbg_ctx *dbg, dbg_event_kind kind);
-void            dbg_settle(dbg_ctx *dbg, uint32_t timeout_ms);
-uint64_t        dbg_stack_pointer(const dbg_ctx *dbg);
+void            dbg_emit(IN dbg_ctx *dbg, IN dbg_event_kind kind);
+void            dbg_target_replaced(IN OUT dbg_ctx *dbg);
+void            dbg_settle(IN OUT dbg_ctx *dbg, IN uint32_t timeout_ms);
+uint64_t        dbg_stack_pointer(IN const dbg_ctx *dbg);
 
-dbg_status      bp_temp_plant(dbg_ctx *dbg, uint64_t addr);
-dbg_status      bp_lift_at(dbg_ctx *dbg, uint64_t pc);
+dbg_status      bp_temp_plant(IN OUT dbg_ctx *dbg, IN uint64_t addr);
+dbg_status      bp_lift_at(IN OUT dbg_ctx *dbg, IN uint64_t pc);
 
-plan_result     step_plan_on_stop(dbg_ctx *dbg);
-void            step_plan_cancel(dbg_ctx *dbg);
+plan_result     step_plan_on_stop(IN OUT dbg_ctx *dbg);
+void            step_plan_cancel(IN OUT dbg_ctx *dbg);
 
-sym_module     *sym_module_at(dbg_ctx *dbg, uint64_t addr);
-const sym_func *sym_func_in(const sym_module *module, uint64_t addr);
+sym_module     *sym_module_at(IN dbg_ctx *dbg, IN uint64_t addr);
+const sym_func *sym_func_in(IN const sym_module *module, IN uint64_t addr);
 
 #endif

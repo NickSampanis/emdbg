@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MAX_LINE        1024
 #define MAX_DUMP_BYTES  0x100000u
@@ -36,7 +37,7 @@ enum {
     CMD_REPEAT  = 1 << 2,
 };
 
-typedef dbg_status (*cmd_fn)(dbg_ctx *dbg, cmd_args *args, uintptr_t arg);
+typedef dbg_status (*cmd_fn)(IN dbg_ctx *dbg, IN cmd_args *args, IN uintptr_t arg);
 
 typedef struct cmd_def {
     const char *name;
@@ -53,15 +54,15 @@ enum { FMT_HEX, FMT_ASCII, FMT_UNICODE };
 #define ARG_FMT(arg)               ((unsigned)(((arg) >> 8) & 0xFF))
 #define ARG_SPACE(arg)             ((uint8_t)(((arg) >> 16) & 1) ? EM_SPACE_PHYS : EM_SPACE_VIRT)
 
-static dbg_status arg_end(cmd_args *args)
+static dbg_status arg_end(IN OUT cmd_args *args)
 {
     if (!cmd_at_end(args))
         return cmd_fail(args, NULL, "unexpected '%s'", args->cursor);
     return DBG_OK;
 }
 
-static dbg_status arg_range(dbg_ctx *dbg, cmd_args *args, unsigned width, uint64_t *addr,
-                            uint64_t *count)
+static dbg_status arg_range(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN unsigned width,
+                            OUT uint64_t *addr, OUT uint64_t *count)
 {
     const char *end_at;
     uint64_t    end;
@@ -86,7 +87,7 @@ static dbg_status arg_range(dbg_ctx *dbg, cmd_args *args, unsigned width, uint64
     return DBG_OK;
 }
 
-static size_t arg_word(cmd_args *args, char *buf, size_t cap)
+static size_t arg_word(IN OUT cmd_args *args, OUT char *buf, IN size_t cap)
 {
     size_t len;
 
@@ -101,7 +102,7 @@ static size_t arg_word(cmd_args *args, char *buf, size_t cap)
     return len;
 }
 
-static dbg_status arg_path(cmd_args *args, char *buf, size_t cap)
+static dbg_status arg_path(IN OUT cmd_args *args, OUT char *buf, IN size_t cap)
 {
     const char *start;
     size_t      len;
@@ -128,12 +129,12 @@ static dbg_status arg_path(cmd_args *args, char *buf, size_t cap)
     return DBG_OK;
 }
 
-static void hex64(char *buf, size_t cap, uint64_t value)
+static void hex64(OUT char *buf, IN size_t cap, IN uint64_t value)
 {
     snprintf(buf, cap, "%08" PRIx32 "`%08" PRIx32, (uint32_t)(value >> 32), (uint32_t)value);
 }
 
-static dbg_status cmd_go(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_go(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     dbg_status status;
 
@@ -142,7 +143,7 @@ static dbg_status cmd_go(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return status != DBG_OK ? status : dbg_continue(dbg);
 }
 
-static void print_insn(dbg_ctx *dbg, const dbg_insn *insn)
+static void print_insn(IN dbg_ctx *dbg, IN const dbg_insn *insn)
 {
     dbg_symbol symbol;
     char       addr_text[24];
@@ -165,7 +166,7 @@ static void print_insn(dbg_ctx *dbg, const dbg_insn *insn)
         dbg_out(dbg, DBG_OUT_NORMAL, "%s %-16s %s\n", addr_text, bytes, insn->text);
 }
 
-static void print_location(dbg_ctx *dbg)
+static void print_location(IN OUT dbg_ctx *dbg)
 {
     dbg_insn   insn;
     dbg_source source;
@@ -185,7 +186,7 @@ static void print_location(dbg_ctx *dbg)
     }
 }
 
-static dbg_status step_by_kind(dbg_ctx *dbg, uintptr_t kind)
+static dbg_status step_by_kind(IN OUT dbg_ctx *dbg, IN uintptr_t kind)
 {
     switch (kind) {
         case STEP_OUT:
@@ -205,7 +206,7 @@ static dbg_status step_by_kind(dbg_ctx *dbg, uintptr_t kind)
     }
 }
 
-static dbg_status cmd_step(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_step(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     dbg_status status;
 
@@ -218,7 +219,7 @@ static dbg_status cmd_step(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return status;
 }
 
-static dbg_status cmd_source_mode(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_source_mode(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     dbg_status status;
 
@@ -231,7 +232,7 @@ static dbg_status cmd_source_mode(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return DBG_OK;
 }
 
-static dbg_status cmd_unasm(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_unasm(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     dbg_insn   insns[32];
     uint64_t   addr;
@@ -288,7 +289,7 @@ static dbg_status cmd_unasm(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return DBG_OK;
 }
 
-static const char *bp_type_name(uint8_t type)
+static const char *bp_type_name(IN uint8_t type)
 {
     switch (type) {
         case EM_BP_EXEC:
@@ -301,7 +302,7 @@ static const char *bp_type_name(uint8_t type)
     return "access";
 }
 
-static void print_bp_added(dbg_ctx *dbg, uint32_t id)
+static void print_bp_added(IN dbg_ctx *dbg, IN uint32_t id)
 {
     const dbg_bp *bp;
     char          addr_text[24];
@@ -322,7 +323,7 @@ static void print_bp_added(dbg_ctx *dbg, uint32_t id)
                 bp_type_name(bp->type), bp->len, dbg_bp_where(dbg, id));
 }
 
-static dbg_status cmd_bp(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_bp(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     uint64_t   addr;
     uint32_t   id;
@@ -342,7 +343,7 @@ static dbg_status cmd_bp(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return status;
 }
 
-static dbg_status cmd_ba(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_ba(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     const char *size_at;
     uint64_t    size;
@@ -396,7 +397,7 @@ static dbg_status cmd_ba(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return status;
 }
 
-static dbg_status cmd_bl(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_bl(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     const dbg_bp *bp;
     char          addr_text[24];
@@ -419,7 +420,7 @@ static dbg_status cmd_bl(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return DBG_OK;
 }
 
-static int bp_exists(const dbg_ctx *dbg, uint32_t id)
+static int bp_exists(IN const dbg_ctx *dbg, IN uint32_t id)
 {
     int index;
 
@@ -429,7 +430,7 @@ static int bp_exists(const dbg_ctx *dbg, uint32_t id)
     return 0;
 }
 
-static dbg_status cmd_bc(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_bc(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     const char   *start;
     char         *end;
@@ -486,7 +487,7 @@ static dbg_status cmd_bc(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return last;
 }
 
-static dbg_status cmd_pause(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_pause(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     dbg_status status;
 
@@ -504,7 +505,7 @@ static dbg_status cmd_pause(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return status;
 }
 
-static void print_regs(dbg_ctx *dbg)
+static void print_regs(IN dbg_ctx *dbg)
 {
     const em_x86_regs *regs;
     const em_x86_core *core;
@@ -538,7 +539,7 @@ static void print_regs(dbg_ctx *dbg)
                 (uint32_t)flags);
 }
 
-static dbg_status cmd_reg(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_reg(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     const reg_def *reg;
     const char    *name;
@@ -581,8 +582,8 @@ static dbg_status cmd_reg(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return dbg_put_regs(dbg, reg->block);
 }
 
-static void dump_hex(dbg_ctx *dbg, uint64_t addr, const uint8_t *buf, uint32_t len,
-                     uint32_t valid, unsigned width)
+static void dump_hex(IN dbg_ctx *dbg, IN uint64_t addr, IN const uint8_t *buf, IN uint32_t len,
+                     IN uint32_t valid, IN unsigned width)
 {
     char     line[160];
     char     addr_text[24];
@@ -620,8 +621,8 @@ static void dump_hex(dbg_ctx *dbg, uint64_t addr, const uint8_t *buf, uint32_t l
     }
 }
 
-static void dump_string(dbg_ctx *dbg, uint64_t addr, const uint8_t *buf, uint32_t valid,
-                        unsigned width)
+static void dump_string(IN dbg_ctx *dbg, IN uint64_t addr, IN const uint8_t *buf, IN uint32_t valid,
+                        IN unsigned width)
 {
     char     text[512];
     char     addr_text[24];
@@ -641,7 +642,7 @@ static void dump_string(dbg_ctx *dbg, uint64_t addr, const uint8_t *buf, uint32_
     dbg_out(dbg, DBG_OUT_NORMAL, "%s  \"%s\"\n", addr_text, text);
 }
 
-static dbg_status cmd_dump(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_dump(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     const em_x86_regs *regs;
     unsigned           width;
@@ -693,7 +694,7 @@ static dbg_status cmd_dump(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return status;
 }
 
-static dbg_status cmd_edit(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_edit(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     unsigned   width;
     uint8_t    buf[MAX_EDIT_VALUES * 8];
@@ -725,7 +726,7 @@ static dbg_status cmd_edit(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return status;
 }
 
-static dbg_status cmd_eval(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_eval(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     char       hex_text[24];
     uint64_t   value;
@@ -742,7 +743,7 @@ static dbg_status cmd_eval(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return DBG_OK;
 }
 
-static dbg_status cmd_vtop(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_vtop(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     char       va_text[24];
     char       pa_text[24];
@@ -774,7 +775,7 @@ static dbg_status cmd_vtop(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return DBG_OK;
 }
 
-static dbg_status cmd_connect(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_connect(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     char     host[256];
     char     port_text[16];
@@ -799,7 +800,7 @@ static dbg_status cmd_connect(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return dbg_connect(dbg, host, (uint16_t)port);
 }
 
-static dbg_status cmd_disconnect(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_disconnect(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     dbg_status status;
 
@@ -812,7 +813,7 @@ static dbg_status cmd_disconnect(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return DBG_OK;
 }
 
-static dbg_status cmd_monitor(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_monitor(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     (void)arg;
     if (cmd_at_end(args))
@@ -820,7 +821,7 @@ static dbg_status cmd_monitor(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return dbg_monitor(dbg, args->cursor);
 }
 
-static dbg_status cmd_lds(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_lds(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     char        path[512];
     const char *path_at;
@@ -861,7 +862,7 @@ static dbg_status cmd_lds(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return dbg_sym_scan(dbg, path, base, end);
 }
 
-static dbg_status cmd_lm(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_lm(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     const dbg_module *module;
     char              base_text[24];
@@ -886,7 +887,7 @@ static dbg_status cmd_lm(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return DBG_OK;
 }
 
-static dbg_status cmd_ln(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_ln(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     dbg_source source;
     char       name[160];
@@ -918,7 +919,7 @@ static dbg_status cmd_ln(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return DBG_OK;
 }
 
-static const char *file_name(const char *path)
+static const char *file_name(IN const char *path)
 {
     const char *cursor;
     const char *name;
@@ -930,7 +931,7 @@ static const char *file_name(const char *path)
     return name;
 }
 
-static void print_find_match(dbg_ctx *dbg, const dbg_find_match *match)
+static void print_find_match(IN dbg_ctx *dbg, IN const dbg_find_match *match)
 {
     const char *name;
     const char *dot;
@@ -943,12 +944,17 @@ static void print_find_match(dbg_ctx *dbg, const dbg_find_match *match)
         dbg_out(dbg, DBG_OUT_NORMAL, "lds %.*s %" PRIx64 "        ; %s offset 0x%" PRIx64
                 " rva 0x%x%s\n", module_len, name, match->base, name, match->offset, match->rva,
                 match->aligned ? "" : " (unaligned base)");
+    else if (match->is_elf)
+        dbg_out(dbg, DBG_OUT_NORMAL, "lds %.*s %" PRIx64 "        ; %s offset 0x%" PRIx64
+                " vaddr %" PRIx64 ", ELF load bias %" PRIx64 "%s\n", module_len, name,
+                match->base, name, match->offset, match->vaddr, match->base,
+                match->aligned ? "" : " (unaligned bias)");
     else
         dbg_out(dbg, DBG_OUT_NORMAL, "lds %.*s %" PRIx64 "        ; %s offset 0x%" PRIx64
                 " (not a PE image)\n", module_len, name, match->base, name, match->offset);
 }
 
-static dbg_status eval_word(dbg_ctx *dbg, cmd_args *args, uint64_t *out)
+static dbg_status eval_word(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint64_t *number)
 {
     cmd_args   word_args;
     char       word[128];
@@ -967,7 +973,7 @@ static dbg_status eval_word(dbg_ctx *dbg, cmd_args *args, uint64_t *out)
     word_args.cursor = word;
     word_args.err_at = NULL;
     word_args.err[0] = '\0';
-    status = expr_eval(dbg, &word_args, out);
+    status = expr_eval(dbg, &word_args, number);
     if (status == DBG_OK && !cmd_at_end(&word_args))
         status = cmd_fail(&word_args, NULL, "unexpected '%s'", word_args.cursor);
     if (status != DBG_OK) {
@@ -981,7 +987,7 @@ static dbg_status eval_word(dbg_ctx *dbg, cmd_args *args, uint64_t *out)
     return DBG_OK;
 }
 
-static const char *image_format_name(dbg_image_format format)
+static const char *image_format_name(IN dbg_image_format format)
 {
     switch (format) {
         case DBG_IMAGE_PE:
@@ -996,7 +1002,7 @@ static const char *image_format_name(dbg_image_format format)
     return "?";
 }
 
-static void describe_image(const dbg_image *image, char *detail, size_t cap)
+static void describe_image(IN const dbg_image *image, OUT char *detail, IN size_t cap)
 {
     size_t   len;
     uint32_t index;
@@ -1015,7 +1021,7 @@ static void describe_image(const dbg_image *image, char *detail, size_t cap)
         snprintf(detail + len, cap - len, ", header at %" PRIx64, image->header);
 }
 
-static dbg_status find_image(dbg_ctx *dbg, uint64_t addr)
+static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr)
 {
     dbg_image  image;
     char       detail[DBG_FIND_PATH * 2];
@@ -1027,7 +1033,8 @@ static dbg_status find_image(dbg_ctx *dbg, uint64_t addr)
     if (image.format == DBG_IMAGE_NONE) {
         dbg_out(dbg, DBG_OUT_NORMAL,
                 "no image header found from %" PRIx64 " down to %" PRIx64
-                "; try find <addr> <ext> for a byte search\n", addr, image.lowest);
+                " and no .elf/.debug file in the symbol or executable folders is linked at it;"
+                " try find <addr> <ext> for a byte search\n", addr, image.lowest);
         return DBG_OK;
     }
     if (!image.contains) {
@@ -1038,20 +1045,24 @@ static dbg_status find_image(dbg_ctx *dbg, uint64_t addr)
         return DBG_OK;
     }
     describe_image(&image, detail, sizeof detail);
-    if (image.name[0])
+    if (image.linked)
+        dbg_out(dbg, DBG_OUT_NORMAL, "lds %s %" PRIx64 "        ; ELF linked at its addresses, "
+                "code %" PRIx64 "-%" PRIx64 "%s\n", image.name, image.bias, image.base,
+                image.base + image.size, detail);
+    else if (image.name[0])
         dbg_out(dbg, DBG_OUT_NORMAL, "lds %s %" PRIx64 "        ; %s image %" PRIx64 "-%" PRIx64
-                "%s\n", image.name, image.base, image_format_name(image.format), image.base,
+                "%s\n", image.name, image.bias, image_format_name(image.format), image.base,
                 image.base + image.size, detail);
     else
         dbg_out(dbg, DBG_OUT_NORMAL,
                 "%s image %" PRIx64 "-%" PRIx64 "%s, but no debug record names it and no file "
                 "in the executable folders matches it\n  load it with lds <file> %" PRIx64 "\n",
                 image_format_name(image.format), image.base, image.base + image.size, detail,
-                image.base);
+                image.bias);
     return DBG_OK;
 }
 
-static dbg_status cmd_find_module(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_find_module(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     dbg_find_match *matches;
     char            extension[32];
@@ -1127,13 +1138,14 @@ typedef struct stack_listing {
     bool     args;
 } stack_listing;
 
-static void print_param(void *user, const dbg_local *local)
+static void print_param(IN void *user, IN const dbg_local *local)
 {
     dbg_out((dbg_ctx *)user, DBG_OUT_NORMAL, "      %-24s %-20s = %s\n", local->type, local->name,
             local->value);
 }
 
-static void home_space(dbg_ctx *dbg, const dbg_frame *frame, char *buf, size_t cap)
+static void home_space(IN OUT dbg_ctx *dbg, IN const dbg_frame *frame, OUT char *buf,
+                       IN size_t cap)
 {
     uint64_t slots[4];
     char     text[4][24];
@@ -1152,7 +1164,7 @@ static void home_space(dbg_ctx *dbg, const dbg_frame *frame, char *buf, size_t c
     snprintf(buf, cap, "%s %s %s %s", text[0], text[1], text[2], text[3]);
 }
 
-static bool print_frame(void *user, const dbg_frame *frame)
+static bool print_frame(IN OUT void *user, IN const dbg_frame *frame)
 {
     stack_listing *listing;
     char           site[160];
@@ -1188,7 +1200,7 @@ static bool print_frame(void *user, const dbg_frame *frame)
     return true;
 }
 
-static dbg_status cmd_stack(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_stack(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     stack_listing listing;
     uint64_t      count;
@@ -1217,7 +1229,7 @@ static dbg_status cmd_stack(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return dbg_stack_walk(dbg, (uint32_t)count, print_frame, &listing);
 }
 
-static dbg_status cmd_frame(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_frame(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     stack_listing listing;
     dbg_frame     frame;
@@ -1244,13 +1256,155 @@ static dbg_status cmd_frame(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return DBG_OK;
 }
 
-static dbg_status cmd_dx(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static const dbg_snap *snap_with_id(IN const dbg_ctx *dbg, IN uint32_t id)
+{
+    int index;
+
+    for (index = 0; index < dbg_snap_count(dbg); index++)
+        if (dbg_snap_get(dbg, index)->id == id)
+            return dbg_snap_get(dbg, index);
+    return NULL;
+}
+
+static dbg_status arg_snapshot(IN const dbg_ctx *dbg, IN OUT cmd_args *args,
+                               OUT dbg_snap *snap)
+{
+    const dbg_snap *found;
+    const char     *number_at;
+    char           *number_end;
+    unsigned long   number;
+    dbg_status      status;
+
+    cmd_skip_ws(args);
+    number_at = args->cursor;
+    if (!isdigit((unsigned char)*args->cursor))
+        return cmd_fail(args, NULL, "expected a snapshot number (see .snapshots)");
+    number = strtoul(args->cursor, &number_end, 10);
+    args->cursor = number_end;
+    status = arg_end(args);
+    if (status != DBG_OK)
+        return status;
+    found = snap_with_id(dbg, (uint32_t)number);
+    if (!found)
+        return cmd_fail(args, number_at, "no snapshot %lu (see .snapshots)", number);
+    *snap = *found;
+    return DBG_OK;
+}
+
+static dbg_status cmd_save(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    const dbg_snap *saved;
+    char            name[DBG_SNAP_NAME];
+    uint32_t        id;
+    bool            existed;
+    int             index;
+    dbg_status      status;
+
+    (void)arg;
+    name[0] = '\0';
+    if (!cmd_at_end(args)) {
+        status = arg_path(args, name, sizeof name);
+        if (status != DBG_OK)
+            return status;
+    }
+    existed = false;
+    for (index = 0; name[0] && index < dbg_snap_count(dbg); index++)
+        existed = existed || !strcmp(dbg_snap_get(dbg, index)->name, name);
+    status = dbg_snap_save(dbg, name[0] ? name : NULL, &id);
+    if (status == DBG_E_UNSUPPORTED)
+        return cmd_fail(args, NULL, "the target cannot save snapshots");
+    if (status != DBG_OK)
+        return status;
+    saved = snap_with_id(dbg, id);
+    if (saved)
+        dbg_out(dbg, DBG_OUT_NORMAL, "%s snapshot %u '%s' (vm id %s)\n",
+                existed ? "updated" : "saved", saved->id, saved->name, saved->vm_id);
+    return DBG_OK;
+}
+
+static dbg_status cmd_load(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    dbg_snap   snap;
+    dbg_status status;
+
+    (void)arg;
+    if (!dbg_target_supports(dbg, EM_CMD_SNAP_LOAD))
+        return cmd_fail(args, NULL, "the target cannot load snapshots");
+    status = arg_snapshot(dbg, args, &snap);
+    if (status != DBG_OK)
+        return status;
+    dbg_out(dbg, DBG_OUT_NORMAL, "loading snapshot %u '%s' (vm id %s)\n", snap.id, snap.name,
+            snap.vm_id);
+    status = dbg_snap_load(dbg, snap.id);
+    if (status == DBG_E_BADARG)
+        return cmd_fail(args, NULL, "snapshot %u is no longer on the target, run .snapshots",
+                        snap.id);
+    return status;
+}
+
+static dbg_status cmd_snapdel(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    dbg_snap   snap;
+    dbg_status status;
+
+    (void)arg;
+    if (!dbg_target_supports(dbg, EM_CMD_SNAP_DELETE))
+        return cmd_fail(args, NULL, "the target cannot delete snapshots");
+    status = arg_snapshot(dbg, args, &snap);
+    if (status != DBG_OK)
+        return status;
+    status = dbg_snap_delete(dbg, snap.id);
+    if (status == DBG_E_BADARG)
+        return cmd_fail(args, NULL, "snapshot %u is no longer on the target, run .snapshots",
+                        snap.id);
+    if (status == DBG_OK)
+        dbg_out(dbg, DBG_OUT_NORMAL, "deleted snapshot %u '%s' (vm id %s)\n", snap.id, snap.name,
+                snap.vm_id);
+    return status;
+}
+
+static dbg_status cmd_snapshots(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    const dbg_snap *snap;
+    struct tm      *local;
+    time_t          seconds;
+    char            saved_at[32];
+    int             index;
+    dbg_status      status;
+
+    (void)arg;
+    if (!dbg_target_supports(dbg, EM_CMD_SNAP_LIST))
+        return cmd_fail(args, NULL, "the target cannot list snapshots");
+    status = dbg_snap_list(dbg);
+    if (status != DBG_OK)
+        return status;
+    if (!dbg_snap_count(dbg)) {
+        dbg_out(dbg, DBG_OUT_NORMAL, "no snapshots\n");
+        return DBG_OK;
+    }
+    dbg_out(dbg, DBG_OUT_NORMAL, "   # %-8s %-19s  %s\n", "vm id", "saved at", "name");
+    for (index = 0; index < dbg_snap_count(dbg); index++) {
+        snap = dbg_snap_get(dbg, index);
+        snprintf(saved_at, sizeof saved_at, "-");
+        if (snap->saved_at) {
+            seconds = (time_t)snap->saved_at;
+            local = localtime(&seconds);
+            if (local)
+                strftime(saved_at, sizeof saved_at, "%Y-%m-%d %H:%M:%S", local);
+        }
+        dbg_out(dbg, DBG_OUT_NORMAL, "%4u %-8s %-19s  %s\n", snap->id, snap->vm_id, saved_at,
+                snap->name);
+    }
+    return DBG_OK;
+}
+
+static dbg_status cmd_dx(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     (void)arg;
     return value_dx(dbg, args);
 }
 
-static dbg_status cmd_dv(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_dv(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     dbg_status status;
 
@@ -1266,7 +1420,8 @@ typedef struct symbol_listing {
     int      printed;
 } symbol_listing;
 
-static bool print_symbol(void *user, const char *module, const char *name, uint64_t addr)
+static bool print_symbol(IN OUT void *user, IN const char *module, IN const char *name,
+                         IN uint64_t addr)
 {
     symbol_listing *listing;
     char            addr_text[24];
@@ -1280,7 +1435,7 @@ static bool print_symbol(void *user, const char *module, const char *name, uint6
     return true;
 }
 
-static dbg_status cmd_x(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_x(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     symbol_listing listing;
     char           pattern[256];
@@ -1312,7 +1467,7 @@ static dbg_status cmd_x(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return DBG_OK;
 }
 
-static dbg_status cmd_path(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_path(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     char        dirs[MAX_LINE];
     const char *kind;
@@ -1343,7 +1498,7 @@ static dbg_status cmd_path(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return DBG_OK;
 }
 
-static dbg_status cmd_help(dbg_ctx *dbg, cmd_args *args, uintptr_t arg);
+static dbg_status cmd_help(IN dbg_ctx *dbg, IN cmd_args *args, IN uintptr_t arg);
 
 static const cmd_def commands[] = {
     { "g",           cmd_go,         0,                       CMD_STOPPED,
@@ -1453,6 +1608,14 @@ static const cmd_def commands[] = {
     { "find",        cmd_find_module, 0,                      CMD_TARGET,
       "find <addr> [<ext> [L<len>] [dir]]", "find the image holding addr (header walk), or "
                                             "search files for its bytes" },
+    { ".save",       cmd_save,       0,                       CMD_STOPPED,
+      ".save [name]",               "save a snapshot; an existing name updates that snapshot" },
+    { ".load",       cmd_load,       0,                       CMD_STOPPED,
+      ".load <n>",                  "restore snapshot n (see .snapshots)" },
+    { ".snapshots",  cmd_snapshots,  0,                       CMD_TARGET,
+      ".snapshots",                 "list the target's snapshots and number them" },
+    { ".snapdel",    cmd_snapdel,    0,                       CMD_TARGET,
+      ".snapdel <n>",               "delete snapshot n (see .snapshots)" },
     { ".sympath",    cmd_path,       PATH_SYMBOL,             0,
       ".sympath [\"dir;dir\"]",       "show or set the symbol folders" },
     { ".srcpath",    cmd_path,       PATH_SOURCE,             0,
@@ -1463,7 +1626,7 @@ static const cmd_def commands[] = {
       "help",                       "this list" },
 };
 
-static dbg_status cmd_help(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
+static dbg_status cmd_help(IN dbg_ctx *dbg, IN cmd_args *args, IN uintptr_t arg)
 {
     size_t index;
 
@@ -1480,7 +1643,7 @@ static dbg_status cmd_help(dbg_ctx *dbg, cmd_args *args, uintptr_t arg)
     return DBG_OK;
 }
 
-static const cmd_def *cmd_find(const char *name, size_t len)
+static const cmd_def *cmd_find(IN const char *name, IN size_t len)
 {
     size_t index;
 
@@ -1490,7 +1653,7 @@ static const cmd_def *cmd_find(const char *name, size_t len)
     return NULL;
 }
 
-static void report(dbg_ctx *dbg, const cmd_args *args)
+static void report(IN dbg_ctx *dbg, IN const cmd_args *args)
 {
     int column;
 
@@ -1498,7 +1661,7 @@ static void report(dbg_ctx *dbg, const cmd_args *args)
     dbg_out(dbg, DBG_OUT_ERROR, "%*s^ %s\n", column, "", args->err);
 }
 
-static dbg_status exec_one(dbg_ctx *dbg, const char *line, const char *cmd)
+static dbg_status exec_one(IN OUT dbg_ctx *dbg, IN const char *line, IN const char *cmd)
 {
     const cmd_def *def;
     const char    *name;
@@ -1567,7 +1730,7 @@ static dbg_status exec_one(dbg_ctx *dbg, const char *line, const char *cmd)
     return status;
 }
 
-static char *find_separator(char *cmd)
+static char *find_separator(IN char *cmd)
 {
     bool quoted;
 
@@ -1581,7 +1744,7 @@ static char *find_separator(char *cmd)
     return NULL;
 }
 
-dbg_status dbg_exec(dbg_ctx *dbg, const char *line)
+dbg_status dbg_exec(IN OUT dbg_ctx *dbg, IN const char *line)
 {
     char       buf[MAX_LINE];
     char      *cmd;

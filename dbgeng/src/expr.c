@@ -45,7 +45,7 @@ static const reg_def reg_table[] = {
     R_BASE("gdtr", gdtr), R_BASE("idtr", idtr),
 };
 
-static int name_eq(const char *text, size_t text_len, const char *name)
+static int name_eq(IN const char *text, IN size_t text_len, IN const char *name)
 {
     size_t index;
 
@@ -55,7 +55,7 @@ static int name_eq(const char *text, size_t text_len, const char *name)
     return name[text_len] == '\0';
 }
 
-const reg_def *reg_find(const char *name, size_t len)
+const reg_def *reg_find(IN const char *name, IN size_t len)
 {
     size_t index;
 
@@ -65,7 +65,7 @@ const reg_def *reg_find(const char *name, size_t len)
     return NULL;
 }
 
-uint64_t reg_get(const em_x86_regs *regs, const reg_def *reg)
+uint64_t reg_get(IN const em_x86_regs *regs, IN const reg_def *reg)
 {
     uint64_t value;
 
@@ -74,12 +74,12 @@ uint64_t reg_get(const em_x86_regs *regs, const reg_def *reg)
     return value;
 }
 
-void reg_set(em_x86_regs *regs, const reg_def *reg, uint64_t value)
+void reg_set(IN OUT em_x86_regs *regs, IN const reg_def *reg, IN uint64_t value)
 {
     memcpy((uint8_t *)regs + reg->offset, &value, reg->size);
 }
 
-dbg_status cmd_fail(cmd_args *args, const char *at, const char *fmt, ...)
+dbg_status cmd_fail(IN OUT cmd_args *args, OPT_IN const char *at, IN const char *fmt, ...)
 {
     va_list arg_list;
 
@@ -90,24 +90,24 @@ dbg_status cmd_fail(cmd_args *args, const char *at, const char *fmt, ...)
     return DBG_E_BADARG;
 }
 
-void cmd_skip_ws(cmd_args *args)
+void cmd_skip_ws(IN OUT cmd_args *args)
 {
     while (*args->cursor == ' ' || *args->cursor == '\t')
         args->cursor++;
 }
 
-int cmd_at_end(cmd_args *args)
+int cmd_at_end(IN OUT cmd_args *args)
 {
     cmd_skip_ws(args);
     return *args->cursor == '\0';
 }
 
-static int is_word_char(char ch)
+static int is_word_char(IN char ch)
 {
     return isalnum((unsigned char)ch) || ch == '_' || ch == '`';
 }
 
-static int digit_value(char ch)
+static int digit_value(IN char ch)
 {
     if (ch >= '0' && ch <= '9')
         return ch - '0';
@@ -117,7 +117,7 @@ static int digit_value(char ch)
     return 99;
 }
 
-static int parse_number(const char *text, size_t len, uint64_t *out)
+static int parse_number(IN const char *text, IN size_t len, OUT uint64_t *number)
 {
     uint64_t value;
     unsigned radix;
@@ -160,7 +160,7 @@ static int parse_number(const char *text, size_t len, uint64_t *out)
     }
     if (!digits)
         return 0;
-    *out = value;
+    *number = value;
     return 1;
 }
 
@@ -169,7 +169,7 @@ typedef enum binop {
     OP_SHL, OP_SHR, OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD,
 } binop;
 
-static binop peek_binop(const char *text, int *len)
+static binop peek_binop(IN const char *text, OUT int *len)
 {
     *len = 2;
     if (text[0] == '=' && text[1] == '=')
@@ -210,7 +210,7 @@ static binop peek_binop(const char *text, int *len)
     return OP_NONE;
 }
 
-static int precedence(binop op)
+static int precedence(IN binop op)
 {
     switch (op) {
         case OP_OR:
@@ -243,7 +243,7 @@ static int precedence(binop op)
     return 0;
 }
 
-static uint64_t apply(binop op, uint64_t left, uint64_t right)
+static uint64_t apply(IN binop op, IN uint64_t left, IN uint64_t right)
 {
     switch (op) {
         case OP_OR:
@@ -284,7 +284,7 @@ static uint64_t apply(binop op, uint64_t left, uint64_t right)
     return 0;
 }
 
-static unsigned mem_fn_size(dbg_ctx *dbg, const char *name, size_t len)
+static unsigned mem_fn_size(IN dbg_ctx *dbg, IN const char *name, IN size_t len)
 {
     const em_x86_regs *regs;
 
@@ -305,9 +305,10 @@ static unsigned mem_fn_size(dbg_ctx *dbg, const char *name, size_t len)
     return 0;
 }
 
-static dbg_status parse_binary(dbg_ctx *dbg, cmd_args *args, int min_prec, uint64_t *out);
+static dbg_status parse_binary(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN int min_prec,
+                               OUT uint64_t *number);
 
-static dbg_status parse_primary(dbg_ctx *dbg, cmd_args *args, uint64_t *out)
+static dbg_status parse_primary(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint64_t *number)
 {
     const em_x86_regs *regs;
     const reg_def     *reg;
@@ -328,7 +329,7 @@ static dbg_status parse_primary(dbg_ctx *dbg, cmd_args *args, uint64_t *out)
     start = args->cursor;
     if (*args->cursor == '(') {
         args->cursor++;
-        status = parse_binary(dbg, args, 1, out);
+        status = parse_binary(dbg, args, 1, number);
         if (status != DBG_OK)
             return status;
         cmd_skip_ws(args);
@@ -374,10 +375,10 @@ static dbg_status parse_primary(dbg_ctx *dbg, cmd_args *args, uint64_t *out)
             status = dbg_read_mem(dbg, EM_SPACE_VIRT, addr, &value, size, &done);
             if (status != DBG_OK || done != size)
                 return cmd_fail(args, word, "cannot read memory at %llx", (unsigned long long)addr);
-            *out = value;
+            *number = value;
             return DBG_OK;
         }
-        if (parse_number(word, len, out))
+        if (parse_number(word, len, number))
             return DBG_OK;
     }
 
@@ -388,15 +389,15 @@ static dbg_status parse_primary(dbg_ctx *dbg, cmd_args *args, uint64_t *out)
             return cmd_fail(args, word, "registers are not available while the target runs");
         if (!(regs->valid & EM_RB_BIT(reg->block)))
             return cmd_fail(args, word, "register '%s' is not available", reg->name);
-        *out = reg_get(regs, reg);
+        *number = reg_get(regs, reg);
         return DBG_OK;
     }
-    if (!force_reg && dbg_sym_addr(dbg, word, len, out))
+    if (!force_reg && dbg_sym_addr(dbg, word, len, number))
         return DBG_OK;
     return cmd_fail(args, word, "unknown symbol '%.*s'", (int)len, word);
 }
 
-static dbg_status parse_unary(dbg_ctx *dbg, cmd_args *args, uint64_t *out)
+static dbg_status parse_unary(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint64_t *number)
 {
     char       op;
     uint64_t   value;
@@ -405,29 +406,30 @@ static dbg_status parse_unary(dbg_ctx *dbg, cmd_args *args, uint64_t *out)
     cmd_skip_ws(args);
     op = *args->cursor;
     if (op != '-' && op != '+' && op != '~' && op != '!')
-        return parse_primary(dbg, args, out);
+        return parse_primary(dbg, args, number);
     args->cursor++;
     status = parse_unary(dbg, args, &value);
     if (status != DBG_OK)
         return status;
     switch (op) {
         case '-':
-            *out = 0 - value;
+            *number = 0 - value;
             break;
         case '~':
-            *out = ~value;
+            *number = ~value;
             break;
         case '!':
-            *out = !value;
+            *number = !value;
             break;
         default:
-            *out = value;
+            *number = value;
             break;
     }
     return DBG_OK;
 }
 
-static dbg_status parse_binary(dbg_ctx *dbg, cmd_args *args, int min_prec, uint64_t *out)
+static dbg_status parse_binary(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN int min_prec,
+                               OUT uint64_t *number)
 {
     const char *op_at;
     uint64_t    left;
@@ -455,11 +457,11 @@ static dbg_status parse_binary(dbg_ctx *dbg, cmd_args *args, int min_prec, uint6
             return cmd_fail(args, op_at, "division by zero");
         left = apply(op, left, right);
     }
-    *out = left;
+    *number = left;
     return DBG_OK;
 }
 
-dbg_status expr_eval(dbg_ctx *dbg, cmd_args *args, uint64_t *out)
+dbg_status expr_eval(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint64_t *number)
 {
-    return parse_binary(dbg, args, 1, out);
+    return parse_binary(dbg, args, 1, number);
 }

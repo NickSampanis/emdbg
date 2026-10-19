@@ -5,7 +5,16 @@
 
 #include "emstub/proto.h"
 
-static dbg_status from_em(uint8_t status)
+#define LINK_MAX_REPLY  0x100000u
+
+typedef struct reply_sink {
+    uint8_t *buf;
+    uint32_t cap;
+    uint32_t len;
+    bool     growable;
+} reply_sink;
+
+static dbg_status from_em(IN uint8_t status)
 {
     switch (status) {
         case EM_OK:
@@ -24,7 +33,7 @@ static dbg_status from_em(uint8_t status)
     return DBG_E_PROTOCOL;
 }
 
-static void drop(dbg_link *link)
+static void drop(IN OUT dbg_link *link)
 {
     plat_sock_close(link->sock);
     link->sock = PLAT_SOCK_INVALID;
@@ -32,8 +41,8 @@ static void drop(dbg_link *link)
     link->rx_have = 0;
 }
 
-dbg_status link_open(dbg_link *link, const char *host, uint16_t port, uint32_t timeout_ms,
-                     link_event_fn on_event, void *user)
+dbg_status link_open(OUT dbg_link *link, IN const char *host, IN uint16_t port,
+                     IN uint32_t timeout_ms, IN link_event_fn on_event, IN void *user)
 {
     memset(link, 0, sizeof *link);
     link->sock = PLAT_SOCK_INVALID;
@@ -56,7 +65,7 @@ dbg_status link_open(dbg_link *link, const char *host, uint16_t port, uint32_t t
     return DBG_OK;
 }
 
-void link_close(dbg_link *link)
+void link_close(IN OUT dbg_link *link)
 {
     plat_sock_close(link->sock);
     free(link->rx);
@@ -65,7 +74,7 @@ void link_close(dbg_link *link)
     link->sock = PLAT_SOCK_INVALID;
 }
 
-static int recv_packet(dbg_link *link, uint32_t timeout_ms)
+static int recv_packet(IN OUT dbg_link *link, IN uint32_t timeout_ms)
 {
     em_hdr   hdr;
     uint32_t need;
@@ -79,7 +88,7 @@ static int recv_packet(dbg_link *link, uint32_t timeout_ms)
         if (link->rx_have >= sizeof hdr) {
             memcpy(&hdr, link->rx, sizeof hdr);
             if (hdr.magic != EM_MAGIC || hdr.len > LINK_MAX_PAYLOAD ||
-                (hdr.kind != EM_KIND_REPLY && hdr.kind != EM_KIND_EVENT)) {
+                ((hdr.kind & ~EM_KIND_MORE) != EM_KIND_REPLY && hdr.kind != EM_KIND_EVENT)) {
                 drop(link);
                 return -1;
             }
@@ -107,27 +116,55 @@ static int recv_packet(dbg_link *link, uint32_t timeout_ms)
     }
 }
 
-static void dispatch_event(dbg_link *link, const em_hdr *hdr)
+static void dispatch_event(IN dbg_link *link, IN const em_hdr *hdr)
 {
     if (link->on_event)
         link->on_event(link->user, hdr->type, link->rx + sizeof *hdr, hdr->len);
 }
 
-dbg_status link_call(dbg_link *link, uint16_t type, const void *req, uint32_t req_len,
-                     const void *tail, uint32_t tail_len, void *reply, uint32_t cap,
-                     uint32_t *reply_len, uint32_t timeout_ms)
+static bool sink_append(IN OUT reply_sink *sink, IN const uint8_t *data, IN uint32_t len)
+{
+    uint8_t *grown;
+    uint32_t cap;
+
+    if (!sink->growable) {
+        if (len > sink->cap - sink->len)
+            len = sink->cap - sink->len;
+        if (len)
+            memcpy(sink->buf + sink->len, data, len);
+        sink->len += len;
+        return true;
+    }
+    if (len > LINK_MAX_REPLY - sink->len)
+        return false;
+    if (len > sink->cap - sink->len) {
+        cap = sink->cap ? sink->cap : 0x1000u;
+        while (cap - sink->len < len)
+            cap *= 2;
+        grown = realloc(sink->buf, cap);
+        if (!grown)
+            return false;
+        sink->buf = grown;
+        sink->cap = cap;
+    }
+    if (len)
+        memcpy(sink->buf + sink->len, data, len);
+    sink->len += len;
+    return true;
+}
+
+static dbg_status exchange(IN OUT dbg_link *link, IN uint16_t type, IN const void *req,
+                           IN uint32_t req_len, IN const void *tail, IN uint32_t tail_len,
+                           IN OUT reply_sink *sink, IN uint32_t timeout_ms)
 {
     em_hdr   hdr;
     uint32_t seq;
     uint32_t len;
-    uint32_t copied;
     uint64_t deadline;
     uint64_t now;
     int      result;
 
     len = req_len + tail_len;
-    if (reply_len)
-        *reply_len = 0;
     if (!link->open)
         return DBG_E_DISCONNECTED;
     if (len > link->peer_max || len > LINK_MAX_PAYLOAD)
@@ -174,17 +211,55 @@ dbg_status link_call(dbg_link *link, uint16_t type, const void *req, uint32_t re
             continue;
         if (hdr.type != type)
             return DBG_E_PROTOCOL;
-
-        copied = hdr.len < cap ? hdr.len : cap;
-        if (reply && copied)
-            memcpy(reply, link->rx + sizeof hdr, copied);
-        if (reply_len)
-            *reply_len = reply ? copied : 0;
-        return from_em(hdr.status);
+        if (!sink_append(sink, link->rx + sizeof hdr, hdr.len))
+            return DBG_E_NOMEM;
+        if (!(hdr.kind & EM_KIND_MORE))
+            return from_em(hdr.status);
+        deadline = plat_time_ms() + timeout_ms;
     }
 }
 
-void link_pump(dbg_link *link, uint32_t timeout_ms)
+dbg_status link_call(IN OUT dbg_link *link, IN uint16_t type, IN const void *req,
+                     IN uint32_t req_len, IN const void *tail, IN uint32_t tail_len,
+                     OPT_OUT void *reply, IN uint32_t cap, OPT_OUT uint32_t *reply_len,
+                     IN uint32_t timeout_ms)
+{
+    reply_sink sink;
+    dbg_status status;
+
+    sink.buf = (uint8_t *)reply;
+    sink.cap = reply ? cap : 0;
+    sink.len = 0;
+    sink.growable = false;
+    status = exchange(link, type, req, req_len, tail, tail_len, &sink, timeout_ms);
+    if (reply_len)
+        *reply_len = sink.len;
+    return status;
+}
+
+dbg_status link_call_alloc(IN OUT dbg_link *link, IN uint16_t type, IN const void *req,
+                           IN uint32_t req_len, IN const void *tail, IN uint32_t tail_len,
+                           OUT uint8_t **reply, OUT uint32_t *reply_len, IN uint32_t timeout_ms)
+{
+    reply_sink sink;
+    dbg_status status;
+
+    sink.buf = NULL;
+    sink.cap = 0;
+    sink.len = 0;
+    sink.growable = true;
+    status = exchange(link, type, req, req_len, tail, tail_len, &sink, timeout_ms);
+    if (status != DBG_OK) {
+        free(sink.buf);
+        sink.buf = NULL;
+        sink.len = 0;
+    }
+    *reply = sink.buf;
+    *reply_len = sink.len;
+    return status;
+}
+
+void link_pump(IN OUT dbg_link *link, IN uint32_t timeout_ms)
 {
     em_hdr hdr;
 

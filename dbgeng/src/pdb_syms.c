@@ -83,12 +83,12 @@ static const char *const cv_amd64_names[] = {
 
 static const char *const cv_amd64_high[] = { "r%u", "r%ub", "r%uw", "r%ud" };
 
-static bool is_x86(const pdb_reader *reader)
+static bool is_x86(IN const pdb_reader *reader)
 {
     return reader->machine == PDB_MACHINE_X86;
 }
 
-static const reg_def *cv_register(uint16_t number)
+static const reg_def *cv_register(IN uint16_t number)
 {
     char     name[8];
     uint32_t group;
@@ -105,7 +105,7 @@ static const reg_def *cv_register(uint16_t number)
     return reg_find(name, strlen(name));
 }
 
-static const reg_def *frame_base(const pdb_reader *reader, uint32_t encoded)
+static const reg_def *frame_base(IN const pdb_reader *reader, IN uint32_t encoded)
 {
     static const char *const x64_bases[] = { NULL, "rsp", "rbp", "r13" };
     static const char *const x86_bases[] = { NULL, NULL, "ebp", "ebx" };
@@ -115,29 +115,30 @@ static const reg_def *frame_base(const pdb_reader *reader, uint32_t encoded)
     return name ? reg_find(name, strlen(name)) : NULL;
 }
 
-static bool is_proc(uint16_t kind)
+static bool is_proc(IN uint16_t kind)
 {
     return kind == S_GPROC32 || kind == S_LPROC32 || kind == S_GPROC32_ID ||
            kind == S_LPROC32_ID || kind == S_LPROC32_DPC || kind == S_LPROC32_DPC_ID;
 }
 
-static bool is_inline(uint16_t kind)
+static bool is_inline(IN uint16_t kind)
 {
     return kind == S_INLINESITE || kind == S_INLINESITE2;
 }
 
-static bool opens_scope(uint16_t kind)
+static bool opens_scope(IN uint16_t kind)
 {
     return is_proc(kind) || is_inline(kind) || kind == S_THUNK32 || kind == S_BLOCK32 ||
            kind == S_WITH32 || kind == S_SEPCODE;
 }
 
-static bool is_defrange(uint16_t kind)
+static bool is_defrange(IN uint16_t kind)
 {
     return kind >= S_DEFRANGE && kind <= S_DEFRANGE_REGISTER_REL;
 }
 
-static void push_scope(symbol_walk *walk, uint16_t kind, uint64_t start, uint64_t end)
+static void push_scope(IN OUT symbol_walk *walk, IN uint16_t kind, IN uint64_t start,
+                       IN uint64_t end)
 {
     if (walk->depth < SCOPE_DEPTH) {
         walk->scopes[walk->depth].kind = kind;
@@ -149,8 +150,8 @@ static void push_scope(symbol_walk *walk, uint16_t kind, uint64_t start, uint64_
         walk->inline_depth++;
 }
 
-static bool add_var(symbol_walk *walk, const char *name, size_t len, uint32_t type,
-                    uint32_t flags, uint32_t *out)
+static bool add_var(IN OUT symbol_walk *walk, IN const char *name, IN size_t len, IN uint32_t type,
+                    IN uint32_t flags, OUT uint32_t *var_index)
 {
     sym_builder *builder;
     build_var    var;
@@ -169,12 +170,13 @@ static bool add_var(symbol_walk *walk, const char *name, size_t len, uint32_t ty
             var.scope_end = inner->end;
         }
     }
-    *out = symbuild_var(builder, false, &var);
+    *var_index = symbuild_var(builder, false, &var);
     return builder->status == DBG_OK;
 }
 
-static void add_location(symbol_walk *walk, uint32_t var, uint8_t kind, const reg_def *reg,
-                         int64_t offset, uint64_t start, uint64_t end)
+static void add_location(IN OUT symbol_walk *walk, IN uint32_t var, IN uint8_t kind,
+                         IN const reg_def *reg, IN int64_t offset, IN uint64_t start,
+                         IN uint64_t end)
 {
     sym_builder *builder;
     sym_location location;
@@ -191,8 +193,9 @@ static void add_location(symbol_walk *walk, uint32_t var, uint8_t kind, const re
         builder->vars[var].loc_count++;
 }
 
-static void add_ranges(symbol_walk *walk, uint8_t kind, const reg_def *reg, int64_t offset,
-                       const uint8_t *range, const uint8_t *gaps, uint32_t gap_bytes)
+static void add_ranges(IN OUT symbol_walk *walk, IN uint8_t kind, IN const reg_def *reg,
+                       IN int64_t offset, IN const uint8_t *range, IN const uint8_t *gaps,
+                       IN uint32_t gap_bytes)
 {
     uint64_t start;
     uint64_t end;
@@ -218,7 +221,8 @@ static void add_ranges(symbol_walk *walk, uint8_t kind, const reg_def *reg, int6
         add_location(walk, walk->local, kind, reg, offset, piece, end);
 }
 
-static void read_defrange(symbol_walk *walk, uint16_t kind, const uint8_t *data, uint32_t len)
+static void read_defrange(IN OUT symbol_walk *walk, IN uint16_t kind, IN const uint8_t *data,
+                          IN uint32_t len)
 {
     const reg_def *reg;
 
@@ -253,7 +257,7 @@ static void read_defrange(symbol_walk *walk, uint16_t kind, const uint8_t *data,
     }
 }
 
-static void open_proc(symbol_walk *walk, const uint8_t *data, uint32_t len)
+static void open_proc(IN OUT symbol_walk *walk, IN const uint8_t *data, IN uint32_t len)
 {
     pdb_reader *reader;
     const char *name;
@@ -279,7 +283,7 @@ static void open_proc(symbol_walk *walk, const uint8_t *data, uint32_t len)
     walk->first_var = reader->builder.var_count;
 }
 
-static void classify_stack_var(symbol_walk *walk, build_var *var)
+static void classify_stack_var(IN symbol_walk *walk, IN OUT build_var *var)
 {
     const sym_location *location;
     int64_t             params_at;
@@ -293,7 +297,8 @@ static void classify_stack_var(symbol_walk *walk, build_var *var)
         var->flags = (var->flags & ~SYM_VAR_LOCAL) | SYM_VAR_PARAM;
 }
 
-static bool described_elsewhere(const sym_builder *builder, uint32_t first, uint32_t index)
+static bool described_elsewhere(IN const sym_builder *builder, IN uint32_t first,
+                                IN uint32_t index)
 {
     uint32_t other;
 
@@ -306,7 +311,7 @@ static bool described_elsewhere(const sym_builder *builder, uint32_t first, uint
     return false;
 }
 
-static void drop_duplicates(symbol_walk *walk)
+static void drop_duplicates(IN OUT symbol_walk *walk)
 {
     sym_builder *builder;
     uint32_t     index;
@@ -320,7 +325,7 @@ static void drop_duplicates(symbol_walk *walk)
     builder->var_count = kept;
 }
 
-static void close_proc(symbol_walk *walk)
+static void close_proc(IN OUT symbol_walk *walk)
 {
     sym_builder  *builder;
     build_var    *var;
@@ -349,7 +354,7 @@ static void close_proc(symbol_walk *walk)
     walk->func = NO_FUNC;
 }
 
-static void pop_scope(symbol_walk *walk)
+static void pop_scope(IN OUT symbol_walk *walk)
 {
     uint16_t kind;
 
@@ -363,7 +368,7 @@ static void pop_scope(symbol_walk *walk)
         close_proc(walk);
 }
 
-static void read_frameproc(symbol_walk *walk, const uint8_t *data, uint32_t len)
+static void read_frameproc(IN OUT symbol_walk *walk, IN const uint8_t *data, IN uint32_t len)
 {
     uint32_t flags;
 
@@ -376,7 +381,8 @@ static void read_frameproc(symbol_walk *walk, const uint8_t *data, uint32_t len)
     walk->param_base = frame_base(walk->reader, flags >> 16);
 }
 
-static void read_variable(symbol_walk *walk, uint16_t kind, const uint8_t *data, uint32_t len)
+static void read_variable(IN OUT symbol_walk *walk, IN uint16_t kind, IN const uint8_t *data,
+                          IN uint32_t len)
 {
     const reg_def *reg;
     const char    *name;
@@ -443,7 +449,7 @@ static void read_variable(symbol_walk *walk, uint16_t kind, const uint8_t *data,
     }
 }
 
-void pdb_module_symbols(pdb_reader *reader, const uint8_t *symbols, uint32_t size)
+void pdb_module_symbols(IN OUT pdb_reader *reader, IN const uint8_t *symbols, IN uint32_t size)
 {
     symbol_walk    walk;
     const uint8_t *record;
@@ -499,7 +505,8 @@ void pdb_module_symbols(pdb_reader *reader, const uint8_t *symbols, uint32_t siz
         pop_scope(&walk);
 }
 
-void pdb_global_data(pdb_reader *reader, const uint8_t *data, uint16_t kind, uint32_t len)
+void pdb_global_data(IN OUT pdb_reader *reader, IN const uint8_t *data, IN uint16_t kind,
+                     IN uint32_t len)
 {
     sym_builder *builder;
     build_var    var;

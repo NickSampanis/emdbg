@@ -290,7 +290,7 @@ static void symbol_tests(dbg_ctx *dbg)
     EXPECT("x nosuch!*",            DBG_OK, "0 symbols");
     EXPECT("x z*",                  DBG_OK, "0 symbols");
     EXPECT("x",                     DBG_E_BADARG, "expected a pattern");
-    EXPECT("lds exec_test_old.ids 0", DBG_E_BADARG, "not an .ids or .pdb file");
+    EXPECT("lds exec_test_old.ids 0", DBG_E_BADARG, "not an .ids, .pdb or ELF file");
     EXPECT("lds nosuch.ids 0",      DBG_E_BADARG, "symbol file not found");
     EXPECT("lds exec_test_sym.ids", DBG_E_BADARG, "expected a base address");
     EXPECT(".sympath \"a;b\"; .sympath", DBG_OK, "symbol path: a;b");

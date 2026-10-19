@@ -6,8 +6,8 @@
 
 #include "emdbg/dbgeng.h"
 
-bool disasm_decode(dbg_cpu_mode mode, uint64_t addr, const uint8_t *buf, uint32_t len,
-                   dbg_insn *out, bool *step_over);
+bool disasm_decode(IN dbg_cpu_mode mode, IN uint64_t addr, IN const uint8_t *buf, IN uint32_t len,
+                   OUT dbg_insn *decoded, OPT_OUT bool *step_over);
 
 #define EPILOG_MAX_POPS 16
 
@@ -19,9 +19,9 @@ typedef struct epilog_info {
     int64_t     pop_offsets[EPILOG_MAX_POPS];
 } epilog_info;
 
-bool     disasm_epilog(const uint8_t *code, uint32_t len, epilog_info *out);
+bool     disasm_epilog(IN const uint8_t *code, IN uint32_t len, OUT epilog_info *epilog);
 
-uint32_t disasm_address_mask(dbg_cpu_mode mode, const uint8_t *buf, uint32_t len,
-                             uint8_t *wildcard, uint8_t *starts);
+uint32_t disasm_address_mask(IN dbg_cpu_mode mode, IN const uint8_t *buf, IN uint32_t len,
+                             OUT uint8_t *wildcard, OUT uint8_t *starts);
 
 #endif

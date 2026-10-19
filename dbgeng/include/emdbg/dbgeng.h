@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "emdbg/annotate.h"
 #include "emstub/proto.h"
 #include "emstub/regs_x86.h"
 
@@ -58,40 +59,40 @@ typedef struct dbg_event {
 } dbg_event;
 
 typedef struct dbg_callbacks {
-    void (*output)(void *user, dbg_out_kind kind, const char *text);
-    void (*event)(void *user, const dbg_event *event);
+    void (*output)(IN void *user, IN dbg_out_kind kind, IN const char *text);
+    void (*event)(IN void *user, IN const dbg_event *event);
     void  *user;
 } dbg_callbacks;
 
-const char *dbg_status_str(dbg_status status);
+const char *dbg_status_str(IN dbg_status status);
 
-dbg_ctx    *dbg_create(const dbg_callbacks *callbacks);
-void        dbg_destroy(dbg_ctx *dbg);
+dbg_ctx    *dbg_create(OPT_IN const dbg_callbacks *callbacks);
+void        dbg_destroy(OPT_IN dbg_ctx *dbg);
 
-dbg_status  dbg_connect(dbg_ctx *dbg, const char *host, uint16_t port);
-void        dbg_disconnect(dbg_ctx *dbg);
+dbg_status  dbg_connect(IN OUT dbg_ctx *dbg, IN const char *host, IN uint16_t port);
+void        dbg_disconnect(IN OUT dbg_ctx *dbg);
 
-void        dbg_poll(dbg_ctx *dbg);
+void        dbg_poll(IN OUT dbg_ctx *dbg);
 
-dbg_state   dbg_get_state(const dbg_ctx *dbg);
+dbg_state   dbg_get_state(IN const dbg_ctx *dbg);
 
-const em_hello_rep *dbg_target(const dbg_ctx *dbg);
-bool        dbg_target_supports(const dbg_ctx *dbg, em_cmd cmd);
+const em_hello_rep *dbg_target(IN const dbg_ctx *dbg);
+bool        dbg_target_supports(IN const dbg_ctx *dbg, IN em_cmd cmd);
 
-uint16_t    dbg_current_cpu(const dbg_ctx *dbg);
+uint16_t    dbg_current_cpu(IN const dbg_ctx *dbg);
 
-const em_x86_regs *dbg_regs(const dbg_ctx *dbg);
+const em_x86_regs *dbg_regs(IN const dbg_ctx *dbg);
 
-dbg_status  dbg_fetch_regs(dbg_ctx *dbg, uint32_t blocks);
+dbg_status  dbg_fetch_regs(IN OUT dbg_ctx *dbg, IN uint32_t blocks);
 
-dbg_status  dbg_read_mem(dbg_ctx *dbg, uint8_t space, uint64_t addr, void *buf, uint32_t len,
-                         uint32_t *done);
-dbg_status  dbg_write_mem(dbg_ctx *dbg, uint8_t space, uint64_t addr, const void *buf,
-                          uint32_t len, uint32_t *done);
+dbg_status  dbg_read_mem(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t addr, OUT void *buf,
+                         IN uint32_t len, OPT_OUT uint32_t *done);
+dbg_status  dbg_write_mem(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t addr,
+                          IN const void *buf, IN uint32_t len, OPT_OUT uint32_t *done);
 
-dbg_status  dbg_continue(dbg_ctx *dbg);
-dbg_status  dbg_step(dbg_ctx *dbg);
-dbg_status  dbg_pause(dbg_ctx *dbg);
+dbg_status  dbg_continue(IN OUT dbg_ctx *dbg);
+dbg_status  dbg_step(IN OUT dbg_ctx *dbg);
+dbg_status  dbg_pause(IN OUT dbg_ctx *dbg);
 
 typedef enum dbg_cpu_mode {
     DBG_MODE_REAL16,
@@ -123,20 +124,20 @@ typedef struct dbg_insn {
     char     text[DBG_INSN_TEXT];
 } dbg_insn;
 
-dbg_cpu_mode dbg_get_cpu_mode(const dbg_ctx *dbg);
+dbg_cpu_mode dbg_get_cpu_mode(IN const dbg_ctx *dbg);
 
-uint64_t    dbg_pc(const dbg_ctx *dbg);
+uint64_t    dbg_pc(IN const dbg_ctx *dbg);
 
-dbg_status  dbg_disasm(dbg_ctx *dbg, uint64_t addr, dbg_insn *out, uint32_t max,
-                       uint32_t *count);
+dbg_status  dbg_disasm(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_insn *insns, IN uint32_t max,
+                       OUT uint32_t *count);
 
-dbg_status  dbg_step_over(dbg_ctx *dbg);
-dbg_status  dbg_step_out(dbg_ctx *dbg);
-dbg_status  dbg_step_line(dbg_ctx *dbg, bool into);
-dbg_status  dbg_step_to_call(dbg_ctx *dbg);
-dbg_status  dbg_step_to_branch(dbg_ctx *dbg);
-void        dbg_set_source_step(dbg_ctx *dbg, bool on);
-bool        dbg_get_source_step(const dbg_ctx *dbg);
+dbg_status  dbg_step_over(IN OUT dbg_ctx *dbg);
+dbg_status  dbg_step_out(IN OUT dbg_ctx *dbg);
+dbg_status  dbg_step_line(IN OUT dbg_ctx *dbg, IN bool into);
+dbg_status  dbg_step_to_call(IN OUT dbg_ctx *dbg);
+dbg_status  dbg_step_to_branch(IN OUT dbg_ctx *dbg);
+void        dbg_set_source_step(IN OUT dbg_ctx *dbg, IN bool on);
+bool        dbg_get_source_step(IN const dbg_ctx *dbg);
 
 typedef struct dbg_bp {
     uint32_t id;
@@ -148,20 +149,39 @@ typedef struct dbg_bp {
     uint32_t hits;
 } dbg_bp;
 
-dbg_status    dbg_bp_add(dbg_ctx *dbg, uint8_t type, uint64_t addr, uint8_t len, uint32_t *id);
-dbg_status    dbg_bp_remove(dbg_ctx *dbg, uint32_t id);
-dbg_status    dbg_bp_enable(dbg_ctx *dbg, uint32_t id, bool enable);
+dbg_status    dbg_bp_add(IN OUT dbg_ctx *dbg, IN uint8_t type, IN uint64_t addr, IN uint8_t len,
+                         OPT_OUT uint32_t *id);
+dbg_status    dbg_bp_remove(IN OUT dbg_ctx *dbg, IN uint32_t id);
+dbg_status    dbg_bp_enable(IN OUT dbg_ctx *dbg, IN uint32_t id, IN bool enable);
 
-int           dbg_bp_count(const dbg_ctx *dbg);
-const dbg_bp *dbg_bp_get(const dbg_ctx *dbg, int index);
-const dbg_bp *dbg_bp_find(const dbg_ctx *dbg, uint64_t addr);
-const char   *dbg_bp_where(const dbg_ctx *dbg, uint32_t id);
+int           dbg_bp_count(IN const dbg_ctx *dbg);
+const dbg_bp *dbg_bp_get(IN const dbg_ctx *dbg, IN int index);
+const dbg_bp *dbg_bp_find(IN const dbg_ctx *dbg, IN uint64_t addr);
+const char   *dbg_bp_where(IN const dbg_ctx *dbg, IN uint32_t id);
 
-dbg_status  dbg_translate(dbg_ctx *dbg, uint64_t va, uint64_t *pa, uint32_t *flags);
+dbg_status  dbg_translate(IN OUT dbg_ctx *dbg, IN uint64_t va, OUT uint64_t *pa,
+                          OPT_OUT uint32_t *flags);
 
-dbg_status  dbg_monitor(dbg_ctx *dbg, const char *cmd);
+dbg_status  dbg_monitor(IN OUT dbg_ctx *dbg, IN const char *cmd);
 
-dbg_status  dbg_exec(dbg_ctx *dbg, const char *line);
+#define DBG_SNAP_ID   (EM_SNAP_ID_MAX + 1)
+#define DBG_SNAP_NAME (EM_SNAP_NAME_MAX + 1)
+
+typedef struct dbg_snap {
+    uint32_t id;
+    char     vm_id[DBG_SNAP_ID];
+    char     name[DBG_SNAP_NAME];
+    uint64_t saved_at;
+} dbg_snap;
+
+int             dbg_snap_count(IN const dbg_ctx *dbg);
+const dbg_snap *dbg_snap_get(IN const dbg_ctx *dbg, IN int index);
+dbg_status      dbg_snap_list(IN OUT dbg_ctx *dbg);
+dbg_status      dbg_snap_save(IN OUT dbg_ctx *dbg, OPT_IN const char *name, OPT_OUT uint32_t *id);
+dbg_status      dbg_snap_load(IN OUT dbg_ctx *dbg, IN uint32_t id);
+dbg_status      dbg_snap_delete(IN OUT dbg_ctx *dbg, IN uint32_t id);
+
+dbg_status  dbg_exec(IN OUT dbg_ctx *dbg, IN const char *line);
 
 typedef struct dbg_module {
     const char *name;
@@ -190,26 +210,30 @@ typedef struct dbg_source {
     uint64_t    end;
 } dbg_source;
 
-dbg_status        dbg_set_sym_path(dbg_ctx *dbg, const char *dirs);
-dbg_status        dbg_set_src_path(dbg_ctx *dbg, const char *dirs);
-const char       *dbg_get_sym_path(const dbg_ctx *dbg);
-const char       *dbg_get_src_path(const dbg_ctx *dbg);
-dbg_status        dbg_set_exe_path(dbg_ctx *dbg, const char *dirs);
-const char       *dbg_get_exe_path(const dbg_ctx *dbg);
+dbg_status        dbg_set_sym_path(IN OUT dbg_ctx *dbg, IN const char *dirs);
+dbg_status        dbg_set_src_path(IN OUT dbg_ctx *dbg, IN const char *dirs);
+const char       *dbg_get_sym_path(IN const dbg_ctx *dbg);
+const char       *dbg_get_src_path(IN const dbg_ctx *dbg);
+dbg_status        dbg_set_exe_path(IN OUT dbg_ctx *dbg, IN const char *dirs);
+const char       *dbg_get_exe_path(IN const dbg_ctx *dbg);
 
-dbg_status        dbg_sym_load(dbg_ctx *dbg, const char *file, uint64_t base);
-dbg_status        dbg_sym_scan(dbg_ctx *dbg, const char *file, uint64_t start, uint64_t end);
+dbg_status        dbg_sym_load(IN OUT dbg_ctx *dbg, IN const char *file, IN uint64_t base);
+dbg_status        dbg_sym_scan(IN OUT dbg_ctx *dbg, IN const char *file, IN uint64_t start,
+                               IN uint64_t end);
 
-int               dbg_module_count(const dbg_ctx *dbg);
-const dbg_module *dbg_module_get(const dbg_ctx *dbg, int index);
+int               dbg_module_count(IN const dbg_ctx *dbg);
+const dbg_module *dbg_module_get(IN const dbg_ctx *dbg, IN int index);
 
-bool        dbg_sym_name(const dbg_ctx *dbg, uint64_t addr, dbg_symbol *out);
-bool        dbg_sym_format(const dbg_ctx *dbg, uint64_t addr, char *buf, size_t cap);
-bool        dbg_sym_addr(const dbg_ctx *dbg, const char *name, size_t len, uint64_t *addr);
+bool        dbg_sym_name(IN const dbg_ctx *dbg, IN uint64_t addr, OUT dbg_symbol *symbol);
+bool        dbg_sym_format(IN const dbg_ctx *dbg, IN uint64_t addr, OUT char *buf, IN size_t cap);
+bool        dbg_sym_addr(IN const dbg_ctx *dbg, IN const char *name, IN size_t len,
+                         OUT uint64_t *addr);
 
-typedef bool (*dbg_sym_fn)(void *user, const char *module, const char *name, uint64_t addr);
+typedef bool (*dbg_sym_fn)(IN void *user, IN const char *module, IN const char *name,
+                           IN uint64_t addr);
 
-int         dbg_sym_enum(const dbg_ctx *dbg, const char *pattern, dbg_sym_fn fn, void *user);
+int         dbg_sym_enum(IN const dbg_ctx *dbg, IN const char *pattern, IN dbg_sym_fn fn,
+                         IN void *user);
 
 #define DBG_FIND_PATH 512
 
@@ -217,14 +241,16 @@ typedef struct dbg_find_match {
     char     file[DBG_FIND_PATH];
     uint64_t offset;
     uint32_t rva;
+    uint64_t vaddr;
     uint64_t base;
     bool     is_pe;
+    bool     is_elf;
     bool     aligned;
 } dbg_find_match;
 
-dbg_status  dbg_find(dbg_ctx *dbg, uint64_t addr, uint32_t len, const char *extension,
-                     const char *dirs, dbg_find_match *matches, int max, int *count,
-                     int *files_searched);
+dbg_status  dbg_find(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint32_t len,
+                     IN const char *extension, OPT_IN const char *dirs, OUT dbg_find_match *matches,
+                     IN int max, OUT int *count, OUT int *files_searched);
 
 typedef enum dbg_image_format {
     DBG_IMAGE_NONE,
@@ -236,7 +262,9 @@ typedef enum dbg_image_format {
 typedef struct dbg_image {
     dbg_image_format format;
     bool             contains;
+    bool             linked;
     uint64_t         base;
+    uint64_t         bias;
     uint64_t         header;
     uint64_t         size;
     uint64_t         lowest;
@@ -247,7 +275,7 @@ typedef struct dbg_image {
     uint32_t         build_id_len;
 } dbg_image;
 
-dbg_status  dbg_find_image(dbg_ctx *dbg, uint64_t addr, dbg_image *out);
+dbg_status  dbg_find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_image *image);
 
 typedef struct dbg_local {
     bool        is_param;
@@ -257,9 +285,9 @@ typedef struct dbg_local {
     const char *value;
 } dbg_local;
 
-typedef void (*dbg_local_fn)(void *user, const dbg_local *local);
+typedef void (*dbg_local_fn)(IN void *user, IN const dbg_local *local);
 
-dbg_status  dbg_locals(dbg_ctx *dbg, dbg_local_fn fn, void *user);
+dbg_status  dbg_locals(IN OUT dbg_ctx *dbg, IN dbg_local_fn fn, IN void *user);
 
 typedef struct dbg_frame {
     uint32_t number;
@@ -271,15 +299,16 @@ typedef struct dbg_frame {
     bool     have_return;
 } dbg_frame;
 
-typedef bool (*dbg_frame_fn)(void *user, const dbg_frame *frame);
+typedef bool (*dbg_frame_fn)(IN void *user, IN const dbg_frame *frame);
 
-dbg_status  dbg_stack_walk(dbg_ctx *dbg, uint32_t max_frames, dbg_frame_fn fn, void *user);
+dbg_status  dbg_stack_walk(IN OUT dbg_ctx *dbg, IN uint32_t max_frames, IN dbg_frame_fn fn,
+                           IN void *user);
 
-dbg_status  dbg_set_frame(dbg_ctx *dbg, uint32_t number);
-uint32_t    dbg_get_frame(const dbg_ctx *dbg);
-dbg_status  dbg_frame_info(dbg_ctx *dbg, dbg_frame *out);
-dbg_status  dbg_frame_params(dbg_ctx *dbg, const dbg_frame *frame, dbg_local_fn fn,
-                             void *user);
+dbg_status  dbg_set_frame(IN OUT dbg_ctx *dbg, IN uint32_t number);
+uint32_t    dbg_get_frame(IN const dbg_ctx *dbg);
+dbg_status  dbg_frame_info(IN OUT dbg_ctx *dbg, OUT dbg_frame *stack_frame);
+dbg_status  dbg_frame_params(IN OUT dbg_ctx *dbg, IN const dbg_frame *frame, IN dbg_local_fn fn,
+                             IN void *user);
 
 typedef struct dbg_eval_result {
     char type[128];
@@ -293,14 +322,15 @@ typedef struct dbg_eval_child {
     const dbg_eval_result *result;
 } dbg_eval_child;
 
-typedef void (*dbg_eval_child_fn)(void *user, const dbg_eval_child *child);
+typedef void (*dbg_eval_child_fn)(IN void *user, IN const dbg_eval_child *child);
 
-dbg_status  dbg_eval(dbg_ctx *dbg, const char *expr, dbg_eval_result *out);
-dbg_status  dbg_eval_children(dbg_ctx *dbg, const char *expr, dbg_eval_child_fn fn,
-                              void *user);
+dbg_status  dbg_eval(IN OUT dbg_ctx *dbg, IN const char *expr, OUT dbg_eval_result *result);
+dbg_status  dbg_eval_children(IN OUT dbg_ctx *dbg, IN const char *expr, IN dbg_eval_child_fn fn,
+                              IN void *user);
 
-bool        dbg_source_at(dbg_ctx *dbg, uint64_t addr, dbg_source *out);
-dbg_status  dbg_line_addr(dbg_ctx *dbg, const char *file, uint32_t line, uint64_t *addr);
+bool        dbg_source_at(IN dbg_ctx *dbg, IN uint64_t addr, OUT dbg_source *source);
+dbg_status  dbg_line_addr(IN OUT dbg_ctx *dbg, IN const char *file, IN uint32_t line,
+                          OUT uint64_t *addr);
 
 #ifdef __cplusplus
 }

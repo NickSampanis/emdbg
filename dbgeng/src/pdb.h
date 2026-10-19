@@ -61,29 +61,31 @@ typedef struct pdb_reader {
     pdb_types    types;
 } pdb_reader;
 
-static inline uint16_t read_u16(const uint8_t *bytes)
+static inline uint16_t read_u16(IN const uint8_t *bytes)
 {
     return (uint16_t)(bytes[0] | bytes[1] << 8);
 }
 
-static inline uint32_t read_u32(const uint8_t *bytes)
+static inline uint32_t read_u32(IN const uint8_t *bytes)
 {
     return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 |
            (uint32_t)bytes[3] << 24;
 }
 
-dbg_status pdb_stream_read(pdb_reader *reader, uint32_t index, pdb_stream *out);
-bool       pdb_section_rva(const pdb_reader *reader, uint16_t section, uint32_t offset,
-                           uint64_t *rva);
-uint32_t   pdb_numeric(const uint8_t *data, uint32_t len, int64_t *value);
-bool       pdb_name(const uint8_t *data, uint32_t len, const char **text, size_t *text_len);
+dbg_status pdb_stream_read(IN pdb_reader *reader, IN uint32_t index, OUT pdb_stream *contents);
+bool       pdb_section_rva(IN const pdb_reader *reader, IN uint16_t section, IN uint32_t offset,
+                           OUT uint64_t *rva);
+uint32_t   pdb_numeric(IN const uint8_t *data, IN uint32_t len, OUT int64_t *value);
+bool       pdb_name(IN const uint8_t *data, IN uint32_t len, OUT const char **text,
+                    OUT size_t *text_len);
 
-dbg_status pdb_types_open(pdb_reader *reader);
-uint32_t   pdb_type(pdb_reader *reader, uint32_t index);
-void       pdb_types_finish(pdb_reader *reader);
-void       pdb_types_close(pdb_reader *reader);
+dbg_status pdb_types_open(IN OUT pdb_reader *reader);
+uint32_t   pdb_type(IN OUT pdb_reader *reader, IN uint32_t index);
+void       pdb_types_finish(IN OUT pdb_reader *reader);
+void       pdb_types_close(IN OUT pdb_reader *reader);
 
-void pdb_module_symbols(pdb_reader *reader, const uint8_t *symbols, uint32_t size);
-void pdb_global_data(pdb_reader *reader, const uint8_t *record, uint16_t kind, uint32_t len);
+void pdb_module_symbols(IN OUT pdb_reader *reader, IN const uint8_t *symbols, IN uint32_t size);
+void pdb_global_data(IN OUT pdb_reader *reader, IN const uint8_t *record, IN uint16_t kind,
+                     IN uint32_t len);
 
 #endif

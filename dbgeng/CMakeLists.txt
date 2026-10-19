@@ -3,6 +3,15 @@ add_library(dbgeng STATIC
     src/cmd.c
     src/dbg.c
     src/disasm.c
+    src/dwarf.c
+    src/dwarf_arch.c
+    src/dwarf_expr.c
+    src/dwarf_frame.c
+    src/dwarf_line.c
+    src/dwarf_loc.c
+    src/dwarf_syms.c
+    src/dwarf_types.c
+    src/elf.c
     src/expr.c
     src/find.c
     src/ids.c
@@ -12,6 +21,7 @@ add_library(dbgeng STATIC
     src/pdb_syms.c
     src/pdb_types.c
     src/step.c
+    src/snap.c
     src/sym.c
     src/symbuild.c
     src/unwind.c

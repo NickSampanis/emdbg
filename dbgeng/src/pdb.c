@@ -34,25 +34,25 @@
 
 #define NAMES_SIGNATURE      0xeffeeffeu
 
-static dbg_status corrupt(const pdb_reader *reader, const char *what)
+static dbg_status corrupt(IN const pdb_reader *reader, IN const char *what)
 {
     dbg_out(reader->dbg, DBG_OUT_ERROR, "%s: corrupt PDB (%s)\n", reader->module->symbol_file,
             what);
     return DBG_E_BADARG;
 }
 
-static uint32_t blocks_for(const msf_file *msf, uint32_t bytes)
+static uint32_t blocks_for(IN const msf_file *msf, IN uint32_t bytes)
 {
     return bytes / msf->block_size + (bytes % msf->block_size != 0);
 }
 
-static bool block_ok(const msf_file *msf, uint32_t block)
+static bool block_ok(IN const msf_file *msf, IN uint32_t block)
 {
     return block < msf->block_count &&
            (size_t)block * msf->block_size + msf->block_size <= msf->size;
 }
 
-static uint32_t stream_size(const msf_file *msf, uint32_t index)
+static uint32_t stream_size(IN const msf_file *msf, IN uint32_t index)
 {
     uint32_t size;
 
@@ -60,7 +60,7 @@ static uint32_t stream_size(const msf_file *msf, uint32_t index)
     return size == MSF_NIL_STREAM ? 0 : size;
 }
 
-static dbg_status msf_open(pdb_reader *reader, const uint8_t *data, size_t size)
+static dbg_status msf_open(IN OUT pdb_reader *reader, IN const uint8_t *data, IN size_t size)
 {
     msf_file      *msf;
     const uint8_t *map;
@@ -118,7 +118,7 @@ static dbg_status msf_open(pdb_reader *reader, const uint8_t *data, size_t size)
     return DBG_OK;
 }
 
-static void msf_close(msf_file *msf)
+static void msf_close(IN OUT msf_file *msf)
 {
     free(msf->directory);
     free(msf->first_block);
@@ -126,7 +126,7 @@ static void msf_close(msf_file *msf)
     msf->first_block = NULL;
 }
 
-dbg_status pdb_stream_read(pdb_reader *reader, uint32_t index, pdb_stream *out)
+dbg_status pdb_stream_read(IN pdb_reader *reader, IN uint32_t index, OUT pdb_stream *contents)
 {
     msf_file      *msf;
     const uint8_t *blocks;
@@ -138,35 +138,35 @@ dbg_status pdb_stream_read(pdb_reader *reader, uint32_t index, pdb_stream *out)
     uint32_t       slot;
 
     msf = &reader->msf;
-    out->data = NULL;
-    out->size = 0;
+    contents->data = NULL;
+    contents->size = 0;
     if (index >= msf->stream_count)
         return corrupt(reader, "stream index");
     size = stream_size(msf, index);
     count = blocks_for(msf, size);
     blocks = msf->directory + 4 + (size_t)msf->stream_count * 4 +
              (size_t)msf->first_block[index] * 4;
-    out->data = malloc(size ? size : 1);
-    if (!out->data)
+    contents->data = malloc(size ? size : 1);
+    if (!contents->data)
         return DBG_E_NOMEM;
     copied = 0;
     for (slot = 0; slot < count; slot++) {
         block = read_u32(blocks + (size_t)slot * 4);
         if (!block_ok(msf, block)) {
-            free(out->data);
-            out->data = NULL;
+            free(contents->data);
+            contents->data = NULL;
             return corrupt(reader, "stream block");
         }
         chunk = size - copied < msf->block_size ? size - copied : msf->block_size;
-        memcpy(out->data + copied, msf->data + (size_t)block * msf->block_size, chunk);
+        memcpy(contents->data + copied, msf->data + (size_t)block * msf->block_size, chunk);
         copied += chunk;
     }
-    out->size = size;
+    contents->size = size;
     return DBG_OK;
 }
 
-static const char *string_in(const pdb_stream *stream, uint32_t offset, uint32_t start,
-                             size_t *len)
+static const char *string_in(IN const pdb_stream *stream, IN uint32_t offset, IN uint32_t start,
+                             OUT size_t *len)
 {
     const char *text;
     const char *end;
@@ -181,7 +181,7 @@ static const char *string_in(const pdb_stream *stream, uint32_t offset, uint32_t
     return text;
 }
 
-static dbg_status read_info(pdb_reader *reader, uint32_t *names_index)
+static dbg_status read_info(IN OUT pdb_reader *reader, OUT uint32_t *names_index)
 {
     pdb_stream     info;
     const uint8_t *cursor;
@@ -246,7 +246,7 @@ static dbg_status read_info(pdb_reader *reader, uint32_t *names_index)
     return DBG_OK;
 }
 
-static dbg_status read_names(pdb_reader *reader, uint32_t index)
+static dbg_status read_names(IN OUT pdb_reader *reader, IN uint32_t index)
 {
     dbg_status status;
 
@@ -263,7 +263,7 @@ static dbg_status read_names(pdb_reader *reader, uint32_t index)
     return DBG_OK;
 }
 
-static const char *name_at(const pdb_reader *reader, uint32_t offset, size_t *len)
+static const char *name_at(IN const pdb_reader *reader, IN uint32_t offset, OUT size_t *len)
 {
     uint32_t bytes;
 
@@ -275,8 +275,8 @@ static const char *name_at(const pdb_reader *reader, uint32_t offset, size_t *le
     return string_in(&reader->names, offset, 12, len);
 }
 
-bool pdb_section_rva(const pdb_reader *reader, uint16_t section, uint32_t offset,
-                        uint64_t *rva)
+bool pdb_section_rva(IN const pdb_reader *reader, IN uint16_t section, IN uint32_t offset,
+                     OUT uint64_t *rva)
 {
     if (!section || section > reader->section_count)
         return false;
@@ -284,7 +284,7 @@ bool pdb_section_rva(const pdb_reader *reader, uint16_t section, uint32_t offset
     return true;
 }
 
-static dbg_status read_sections(pdb_reader *reader, uint16_t stream_index)
+static dbg_status read_sections(IN OUT pdb_reader *reader, IN uint16_t stream_index)
 {
     pdb_stream headers;
     uint64_t   end;
@@ -314,8 +314,8 @@ static dbg_status read_sections(pdb_reader *reader, uint16_t stream_index)
     return DBG_OK;
 }
 
-static uint32_t checksum_file(pdb_reader *reader, const uint8_t *checksums, uint32_t size,
-                              uint32_t entry)
+static uint32_t checksum_file(IN OUT pdb_reader *reader, IN const uint8_t *checksums,
+                              IN uint32_t size, IN uint32_t entry)
 {
     const char *path;
     size_t      len;
@@ -335,8 +335,8 @@ static uint32_t checksum_file(pdb_reader *reader, const uint8_t *checksums, uint
     return reader->file_cache[entry / 4];
 }
 
-static void read_line_block(pdb_reader *reader, const uint8_t *lines, uint32_t size,
-                            const uint8_t *checksums, uint32_t checksums_size)
+static void read_line_block(IN OUT pdb_reader *reader, IN const uint8_t *lines, IN uint32_t size,
+                            IN const uint8_t *checksums, IN uint32_t checksums_size)
 {
     const uint8_t *block;
     uint64_t       base_rva;
@@ -380,7 +380,7 @@ static void read_line_block(pdb_reader *reader, const uint8_t *lines, uint32_t s
     }
 }
 
-static void read_c13(pdb_reader *reader, const uint8_t *data, uint32_t size)
+static void read_c13(IN OUT pdb_reader *reader, IN const uint8_t *data, IN uint32_t size)
 {
     const uint8_t *checksums;
     uint32_t       checksums_size;
@@ -420,7 +420,7 @@ static void read_c13(pdb_reader *reader, const uint8_t *data, uint32_t size)
     reader->file_cache_size = 0;
 }
 
-static dbg_status read_module(pdb_reader *reader, const uint8_t *info)
+static dbg_status read_module(IN OUT pdb_reader *reader, IN const uint8_t *info)
 {
     pdb_stream stream;
     uint32_t   symbols_size;
@@ -450,7 +450,7 @@ static dbg_status read_module(pdb_reader *reader, const uint8_t *info)
     return reader->builder.status;
 }
 
-static void read_globals(pdb_reader *reader, uint16_t stream_index)
+static void read_globals(IN OUT pdb_reader *reader, IN uint16_t stream_index)
 {
     pdb_stream     records;
     const uint8_t *record;
@@ -486,7 +486,7 @@ static void read_globals(pdb_reader *reader, uint16_t stream_index)
     free(records.data);
 }
 
-static dbg_status read_dbi(pdb_reader *reader)
+static dbg_status read_dbi(IN OUT pdb_reader *reader)
 {
     pdb_stream     dbi;
     const uint8_t *modules;
@@ -549,7 +549,8 @@ static dbg_status read_dbi(pdb_reader *reader)
     return status == DBG_OK ? reader->builder.status : status;
 }
 
-dbg_status pdb_parse(dbg_ctx *dbg, sym_module *module, const uint8_t *data, size_t size)
+dbg_status pdb_parse(IN dbg_ctx *dbg, IN OUT sym_module *module, IN const uint8_t *data,
+                     IN size_t size)
 {
     pdb_reader reader;
     uint32_t   names_index;

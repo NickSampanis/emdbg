@@ -1,4 +1,5 @@
 #include "dbg.h"
+#include "elf.h"
 #include "image.h"
 
 #include <ctype.h>
@@ -20,22 +21,23 @@
 #define SCAN_PAGE        0x1000u
 #define SCAN_MAX_HITS    16
 #define CR0_PG           0x80000000u
+#define ELF_CHECK_BYTES  256u
 
-static const char *const symbol_extensions[] = { ".ids", ".pdb" };
+static const char *const symbol_extensions[] = { ".ids", ".pdb", ".debug", ".elf", ".so" };
 static const char *const image_extensions[] = { ".efi", ".dll", ".exe", ".sys" };
 
-static uint32_t read_u32(const uint8_t *bytes)
+static uint32_t read_u32(IN const uint8_t *bytes)
 {
     return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 |
            (uint32_t)bytes[3] << 24;
 }
 
-static uint64_t read_u64(const uint8_t *bytes)
+static uint64_t read_u64(IN const uint8_t *bytes)
 {
     return (uint64_t)read_u32(bytes) | (uint64_t)read_u32(bytes + 4) << 32;
 }
 
-static char *dup_text(const char *text, size_t len)
+static char *dup_text(IN const char *text, IN size_t len)
 {
     char *copy;
 
@@ -47,19 +49,19 @@ static char *dup_text(const char *text, size_t len)
     return copy;
 }
 
-static bool is_separator(char ch)
+static bool is_separator(IN char ch)
 {
     return ch == '/' || ch == '\\';
 }
 
-static bool is_absolute(const char *path)
+static bool is_absolute(IN const char *path)
 {
     if (is_separator(path[0]))
         return true;
     return isalpha((unsigned char)path[0]) && path[1] == ':';
 }
 
-static const char *base_name(const char *path)
+static const char *base_name(IN const char *path)
 {
     const char *cursor;
     const char *name;
@@ -71,7 +73,7 @@ static const char *base_name(const char *path)
     return name;
 }
 
-static bool names_equal(const char *left, const char *right)
+static bool names_equal(IN const char *left, IN const char *right)
 {
     while (*left && tolower((unsigned char)*left) == tolower((unsigned char)*right)) {
         left++;
@@ -80,7 +82,7 @@ static bool names_equal(const char *left, const char *right)
     return *left == '\0' && *right == '\0';
 }
 
-static bool names_equal_len(const char *name, const char *text, size_t len)
+static bool names_equal_len(IN const char *name, IN const char *text, IN size_t len)
 {
     size_t index;
 
@@ -90,7 +92,7 @@ static bool names_equal_len(const char *name, const char *text, size_t len)
     return name[len] == '\0';
 }
 
-static bool paths_equal(const char *left, const char *right)
+static bool paths_equal(IN const char *left, IN const char *right)
 {
     char left_ch;
     char right_ch;
@@ -107,7 +109,7 @@ static bool paths_equal(const char *left, const char *right)
     }
 }
 
-static bool file_exists(const char *path)
+static bool file_exists(IN const char *path)
 {
     FILE *file;
 
@@ -118,7 +120,7 @@ static bool file_exists(const char *path)
     return true;
 }
 
-static char *join_existing(const char *dir, size_t dir_len, const char *name)
+static char *join_existing(IN const char *dir, IN size_t dir_len, IN const char *name)
 {
     char  *path;
     size_t name_len;
@@ -142,7 +144,7 @@ static char *join_existing(const char *dir, size_t dir_len, const char *name)
     return NULL;
 }
 
-static char *search_dirs(const char *dirs, const char *name)
+static char *search_dirs(OPT_IN const char *dirs, IN const char *name)
 {
     const char *dir;
     const char *dir_end;
@@ -167,25 +169,27 @@ static char *search_dirs(const char *dirs, const char *name)
     return NULL;
 }
 
-static char *locate(const char *dirs, const char *path)
+static char *locate(IN const char *dirs, IN const char *path)
 {
     if (file_exists(path))
         return dup_text(path, strlen(path));
     return search_dirs(dirs, path);
 }
 
-static char *find_symbol_file(const dbg_ctx *dbg, const char *file)
+static char *find_symbol_file(IN const dbg_ctx *dbg, IN const char *file)
 {
-    char  *found;
-    char  *candidate;
-    size_t len;
-    size_t extension_len;
-    size_t index;
+    const char *dot;
+    char       *found;
+    char       *candidate;
+    size_t      len;
+    size_t      extension_len;
+    size_t      index;
 
     found = locate(dbg->sym_path, file);
-    if (found || strchr(base_name(file), '.'))
+    if (found)
         return found;
-    len = strlen(file);
+    dot = strchr(base_name(file), '.');
+    len = dot ? (size_t)(dot - file) : strlen(file);
     for (index = 0; index < sizeof symbol_extensions / sizeof symbol_extensions[0] && !found;
          index++) {
         extension_len = strlen(symbol_extensions[index]);
@@ -200,7 +204,7 @@ static char *find_symbol_file(const dbg_ctx *dbg, const char *file)
     return found;
 }
 
-uint8_t *sym_read_file(const char *path, size_t *size)
+uint8_t *sym_read_file(IN const char *path, OUT size_t *size)
 {
     FILE    *file;
     uint8_t *data;
@@ -225,7 +229,7 @@ uint8_t *sym_read_file(const char *path, size_t *size)
     return data;
 }
 
-static char *module_name_of(const char *path)
+static char *module_name_of(IN const char *path)
 {
     const char *name;
     const char *dot;
@@ -235,7 +239,7 @@ static char *module_name_of(const char *path)
     return dup_text(name, dot && dot != name ? (size_t)(dot - name) : strlen(name));
 }
 
-static void module_free(sym_module *module)
+static void module_free(IN OUT sym_module *module)
 {
     uint32_t index;
 
@@ -258,11 +262,14 @@ static void module_free(sym_module *module)
     free(module->globals);
     free(module->locations);
     free(module->cfas);
+    cfi_free(module->cfi);
+    free(module->expr_bytes);
+    free(module->exprs);
     free(module->name);
     free(module->symbol_file);
 }
 
-static int compare_funcs(const void *left, const void *right)
+static int compare_funcs(IN const void *left, IN const void *right)
 {
     const sym_func *left_func;
     const sym_func *right_func;
@@ -274,7 +281,7 @@ static int compare_funcs(const void *left, const void *right)
     return left_func->start < right_func->start ? -1 : 1;
 }
 
-static int compare_lines(const void *left, const void *right)
+static int compare_lines(IN const void *left, IN const void *right)
 {
     const sym_line *left_line;
     const sym_line *right_line;
@@ -286,7 +293,7 @@ static int compare_lines(const void *left, const void *right)
     return left_line->start < right_line->start ? -1 : 1;
 }
 
-static int compare_func_names(const void *left, const void *right)
+static int compare_func_names(IN const void *left, IN const void *right)
 {
     const sym_func *const *left_func;
     const sym_func *const *right_func;
@@ -296,7 +303,7 @@ static int compare_func_names(const void *left, const void *right)
     return strcmp((*left_func)->name, (*right_func)->name);
 }
 
-static int compare_line_numbers(const void *left, const void *right)
+static int compare_line_numbers(IN const void *left, IN const void *right)
 {
     const sym_line *const *left_line;
     const sym_line *const *right_line;
@@ -310,7 +317,7 @@ static int compare_line_numbers(const void *left, const void *right)
     return (*left_line)->start < (*right_line)->start ? -1 : 1;
 }
 
-static int compare_var_names(const void *left, const void *right)
+static int compare_var_names(IN const void *left, IN const void *right)
 {
     const sym_var *const *left_var;
     const sym_var *const *right_var;
@@ -320,7 +327,7 @@ static int compare_var_names(const void *left, const void *right)
     return strcmp((*left_var)->name, (*right_var)->name);
 }
 
-static dbg_status module_build_index(sym_module *module)
+static dbg_status module_build_index(IN OUT sym_module *module)
 {
     sym_file *file;
     uint32_t  index;
@@ -363,13 +370,14 @@ static dbg_status module_build_index(sym_module *module)
     return DBG_OK;
 }
 
-static dbg_status ids_truncated(dbg_ctx *dbg, const sym_module *module)
+static dbg_status ids_truncated(IN dbg_ctx *dbg, IN const sym_module *module)
 {
     dbg_out(dbg, DBG_OUT_ERROR, "%s: truncated .ids file\n", module->symbol_file);
     return DBG_E_BADARG;
 }
 
-static dbg_status ids_parse(dbg_ctx *dbg, sym_module *module, const uint8_t *data, size_t size)
+static dbg_status ids_parse(IN dbg_ctx *dbg, IN OUT sym_module *module, IN const uint8_t *data,
+                            IN size_t size)
 {
     const uint8_t *cursor;
     const uint8_t *data_end;
@@ -463,7 +471,7 @@ static dbg_status ids_parse(dbg_ctx *dbg, sym_module *module, const uint8_t *dat
     return DBG_OK;
 }
 
-static void fix_module_end(sym_module *module)
+static void fix_module_end(IN OUT sym_module *module)
 {
     uint32_t index;
 
@@ -474,7 +482,7 @@ static void fix_module_end(sym_module *module)
             module->pub.end = module->funcs[index].end;
 }
 
-static dbg_status module_insert(dbg_ctx *dbg, sym_module *module)
+static dbg_status module_insert(IN OUT dbg_ctx *dbg, IN sym_module *module)
 {
     sym_module *existing;
     sym_module *grown;
@@ -512,7 +520,8 @@ static dbg_status module_insert(dbg_ctx *dbg, sym_module *module)
     return DBG_OK;
 }
 
-static dbg_status module_parse(dbg_ctx *dbg, const char *file, uint64_t base, sym_module *module)
+static dbg_status module_parse(IN dbg_ctx *dbg, IN const char *file, IN uint64_t base,
+                               OUT sym_module *module)
 {
     uint8_t   *data;
     size_t     size;
@@ -521,6 +530,7 @@ static dbg_status module_parse(dbg_ctx *dbg, const char *file, uint64_t base, sy
     size = 0;
     memset(module, 0, sizeof *module);
     module->pub.base = base;
+    module->bias = base;
     module->symbol_file = find_symbol_file(dbg, file);
     if (!module->symbol_file) {
         dbg_out(dbg, DBG_OUT_ERROR, "%s: symbol file not found (symbol path: %s)\n", file,
@@ -543,9 +553,11 @@ static dbg_status module_parse(dbg_ctx *dbg, const char *file, uint64_t base, sy
         status = pdb_parse(dbg, module, data, size);
     } else if (size >= 4 && !memcmp(data, IDS_MAGIC, 4)) {
         status = ids_parse(dbg, module, data, size);
+    } else if (elf_is_elf(data, size)) {
+        status = elf_parse_module(dbg, module, data, size);
     } else {
         dbg_out(dbg, DBG_OUT_ERROR,
-                "%s: not an .ids or .pdb file (regenerate old .ids files with listDecomp.py)\n",
+                "%s: not an .ids, .pdb or ELF file (regenerate old .ids files with listDecomp.py)\n",
                 module->symbol_file);
         status = DBG_E_BADARG;
     }
@@ -562,7 +574,7 @@ static dbg_status module_parse(dbg_ctx *dbg, const char *file, uint64_t base, sy
     return status;
 }
 
-static void module_rebase(sym_module *module, uint64_t base)
+static void module_rebase(IN OUT sym_module *module, IN uint64_t base)
 {
     uint32_t index;
 
@@ -576,13 +588,14 @@ static void module_rebase(sym_module *module, uint64_t base)
     }
     module->pub.base += base;
     module->pub.end += base;
+    module->bias += base;
 }
 
 
 /*
 * add a module, in case there is another module on the same address, unload it and load the current one
 */
-static dbg_status module_add(dbg_ctx *dbg, sym_module *module)
+static dbg_status module_add(IN OUT dbg_ctx *dbg, IN OUT sym_module *module)
 {
     dbg_status status;
 
@@ -605,7 +618,7 @@ static dbg_status module_add(dbg_ctx *dbg, sym_module *module)
     return DBG_OK;
 }
 
-static void check_pdb_match(dbg_ctx *dbg, const sym_module *module)
+static void check_pdb_match(IN OUT dbg_ctx *dbg, IN const sym_module *module)
 {
     uint8_t  guid[16];
     uint32_t age;
@@ -621,7 +634,72 @@ static void check_pdb_match(dbg_ctx *dbg, const sym_module *module)
             memcmp(guid, module->pdb_guid, sizeof guid) ? ", different GUID" : "");
 }
 
-dbg_status dbg_sym_load(dbg_ctx *dbg, const char *file, uint64_t base)
+static void compare_elf_code(IN OUT dbg_ctx *dbg, IN const sym_module *module,
+                             IN const elf_file *elf, IN const uint8_t *relocated)
+{
+    uint8_t  memory[ELF_CHECK_BYTES];
+    uint64_t start;
+    uint64_t end;
+    uint64_t offset;
+    uint64_t available;
+    uint32_t len;
+    uint32_t done;
+    uint32_t index;
+    uint32_t compared;
+    uint32_t differ;
+
+    done = 0;
+    compared = 0;
+    differ = 0;
+    if (!elf_code_span(elf, &start, &end) || !elf_vaddr_offset(elf, start, &offset, &available))
+        return;
+    len = available < ELF_CHECK_BYTES ? (uint32_t)available : ELF_CHECK_BYTES;
+    dbg_read_mem(dbg, paging_enabled(dbg) ? EM_SPACE_VIRT : EM_SPACE_PHYS, module->bias + start,
+                 memory, len, &done);
+    if (done < len) {
+        dbg_out(dbg, DBG_OUT_NORMAL,
+                "note: cannot read %016" PRIx64 " to check %s against memory\n",
+                module->bias + start, module->symbol_file);
+        return;
+    }
+    for (index = 0; index < len; index++) {
+        if (relocated[offset + index])
+            continue;
+        compared++;
+        if (memory[index] != elf->data[offset + index])
+            differ++;
+    }
+    if (differ)
+        dbg_out(dbg, DBG_OUT_ERROR,
+                "warning: %s does not match the memory at %016" PRIx64
+                " (%u of %u bytes differ): names and lines may be wrong\n",
+                module->symbol_file, module->bias + start, differ, compared);
+}
+
+static void check_elf_match(IN OUT dbg_ctx *dbg, IN const sym_module *module)
+{
+    elf_file elf;
+    uint8_t *data;
+    uint8_t *relocated;
+    size_t   size;
+
+    size = 0;
+    relocated = NULL;
+    if (!module->is_elf || dbg->state != DBG_STATE_STOPPED)
+        return;
+    data = sym_read_file(module->symbol_file, &size);
+    if (!data)
+        return;
+    if (elf_open(data, size, &elf) == DBG_OK) {
+        if (elf_mark_relocated(&elf, &relocated) == DBG_OK)
+            compare_elf_code(dbg, module, &elf, relocated);
+        elf_close(&elf);
+    }
+    free(relocated);
+    free(data);
+}
+
+dbg_status dbg_sym_load(IN OUT dbg_ctx *dbg, IN const char *file, IN uint64_t base)
 {
     sym_module module;
     dbg_status status;
@@ -630,10 +708,11 @@ dbg_status dbg_sym_load(dbg_ctx *dbg, const char *file, uint64_t base)
     if (status != DBG_OK)
         return status;
     check_pdb_match(dbg, &module);
+    check_elf_match(dbg, &module);
     return module_add(dbg, &module);
 }
 
-static char *find_image_file(const dbg_ctx *dbg, const sym_module *module)
+static char *find_image_file(IN const dbg_ctx *dbg, IN const sym_module *module)
 {
     char  *found;
     char  *name;
@@ -664,20 +743,21 @@ static char *find_image_file(const dbg_ctx *dbg, const sym_module *module)
     return found;
 }
 
-bool paging_enabled(const dbg_ctx *dbg)
+bool paging_enabled(IN const dbg_ctx *dbg)
 {
     if (!(dbg->regs.valid & EM_RB_BIT(EM_RB_X86_CTRL)))
         return false;
     return (dbg->regs.ctrl.cr0 & CR0_PG) != 0;
 }
 
-static bool scan_fatal(dbg_status status)
+static bool scan_fatal(IN dbg_status status)
 {
     return status != DBG_OK && status != DBG_E_FAULT && status != DBG_E_PARTIAL;
 }
 
-static dbg_status scan_range(dbg_ctx *dbg, uint8_t space, const image_pattern *patterns,
-                             uint64_t start, uint64_t end, uint64_t *bases, int *base_count)
+static dbg_status scan_range(IN OUT dbg_ctx *dbg, IN uint8_t space,
+                             IN const image_pattern *patterns, IN uint64_t start, IN uint64_t end,
+                             OUT uint64_t *bases, OUT int *base_count)
 {
     uint8_t   *buf;
     uint8_t    check[IMAGE_PATTERN_SIZE];
@@ -744,7 +824,8 @@ static dbg_status scan_range(dbg_ctx *dbg, uint8_t space, const image_pattern *p
 * In case paging is enabled it will look in VA address space otherwise in to PA.
 * The search is done by using patterns that don't exist in relocation table.
 */
-dbg_status dbg_sym_scan(dbg_ctx *dbg, const char *file, uint64_t start, uint64_t end)
+dbg_status dbg_sym_scan(IN OUT dbg_ctx *dbg, IN const char *file, IN uint64_t start,
+                        IN uint64_t end)
 {
     sym_module    module;
     image_pattern patterns[2];
@@ -767,6 +848,13 @@ dbg_status dbg_sym_scan(dbg_ctx *dbg, const char *file, uint64_t start, uint64_t
     status = module_parse(dbg, file, 0, &module);
     if (status != DBG_OK)
         return status;
+    if (module.is_elf) {
+        dbg_out(dbg, DBG_OUT_ERROR,
+                "%s: scanning a range is for PE images; for an ELF use find <addr> .elf, or "
+                "lds %s <bias>\n", module.symbol_file, module.name);
+        module_free(&module);
+        return DBG_E_BADARG;
+    }
     /* find executetable image path in symbol file, executable directories */
     image_path = find_image_file(dbg, &module);
     if (!image_path) {
@@ -817,7 +905,7 @@ dbg_status dbg_sym_scan(dbg_ctx *dbg, const char *file, uint64_t start, uint64_t
     
 }
 
-void sym_free_all(dbg_ctx *dbg)
+void sym_free_all(IN OUT dbg_ctx *dbg)
 {
     int index;
 
@@ -834,7 +922,7 @@ void sym_free_all(dbg_ctx *dbg)
     dbg->exe_path = NULL;
 }
 
-static dbg_status set_path(char **slot, const char *dirs)
+static dbg_status set_path(IN OUT char **slot, OPT_IN const char *dirs)
 {
     char *copy;
 
@@ -849,12 +937,12 @@ static dbg_status set_path(char **slot, const char *dirs)
     return DBG_OK;
 }
 
-dbg_status dbg_set_sym_path(dbg_ctx *dbg, const char *dirs)
+dbg_status dbg_set_sym_path(IN OUT dbg_ctx *dbg, IN const char *dirs)
 {
     return set_path(&dbg->sym_path, dirs);
 }
 
-dbg_status dbg_set_src_path(dbg_ctx *dbg, const char *dirs)
+dbg_status dbg_set_src_path(IN OUT dbg_ctx *dbg, IN const char *dirs)
 {
     sym_file  *file;
     dbg_status status;
@@ -875,39 +963,39 @@ dbg_status dbg_set_src_path(dbg_ctx *dbg, const char *dirs)
     return DBG_OK;
 }
 
-dbg_status dbg_set_exe_path(dbg_ctx *dbg, const char *dirs)
+dbg_status dbg_set_exe_path(IN OUT dbg_ctx *dbg, IN const char *dirs)
 {
     return set_path(&dbg->exe_path, dirs);
 }
 
-const char *dbg_get_exe_path(const dbg_ctx *dbg)
+const char *dbg_get_exe_path(IN const dbg_ctx *dbg)
 {
     return dbg->exe_path ? dbg->exe_path : "";
 }
 
-const char *dbg_get_sym_path(const dbg_ctx *dbg)
+const char *dbg_get_sym_path(IN const dbg_ctx *dbg)
 {
     return dbg->sym_path ? dbg->sym_path : "";
 }
 
-const char *dbg_get_src_path(const dbg_ctx *dbg)
+const char *dbg_get_src_path(IN const dbg_ctx *dbg)
 {
     return dbg->src_path ? dbg->src_path : "";
 }
 
-int dbg_module_count(const dbg_ctx *dbg)
+int dbg_module_count(IN const dbg_ctx *dbg)
 {
     return dbg->module_count;
 }
 
-const dbg_module *dbg_module_get(const dbg_ctx *dbg, int index)
+const dbg_module *dbg_module_get(IN const dbg_ctx *dbg, IN int index)
 {
     if (index < 0 || index >= dbg->module_count)
         return NULL;
     return &dbg->modules[index].pub;
 }
 
-static int module_index_at(const dbg_ctx *dbg, uint64_t addr)
+static int module_index_at(IN const dbg_ctx *dbg, IN uint64_t addr)
 {
     int low;
     int high;
@@ -927,7 +1015,7 @@ static int module_index_at(const dbg_ctx *dbg, uint64_t addr)
     return low - 1;
 }
 
-static const sym_func *func_at(const sym_module *module, uint64_t addr)
+static const sym_func *func_at(IN const sym_module *module, IN uint64_t addr)
 {
     uint32_t low;
     uint32_t high;
@@ -947,7 +1035,7 @@ static const sym_func *func_at(const sym_module *module, uint64_t addr)
     return &module->funcs[low - 1];
 }
 
-static const sym_line *line_at(const sym_module *module, uint64_t addr)
+static const sym_line *line_at(IN const sym_module *module, IN uint64_t addr)
 {
     uint32_t low;
     uint32_t high;
@@ -967,7 +1055,7 @@ static const sym_line *line_at(const sym_module *module, uint64_t addr)
     return &module->lines[low - 1];
 }
 
-bool dbg_sym_name(const dbg_ctx *dbg, uint64_t addr, dbg_symbol *out)
+bool dbg_sym_name(IN const dbg_ctx *dbg, IN uint64_t addr, OUT dbg_symbol *symbol)
 {
     const sym_module *module;
     const sym_func   *func;
@@ -978,13 +1066,13 @@ bool dbg_sym_name(const dbg_ctx *dbg, uint64_t addr, dbg_symbol *out)
         return false;
     module = &dbg->modules[index];
     func = func_at(module, addr);
-    out->module = module->name;
-    out->function = func ? func->name : NULL;
-    out->offset = addr - (func ? func->start : module->pub.base);
+    symbol->module = module->name;
+    symbol->function = func ? func->name : NULL;
+    symbol->offset = addr - (func ? func->start : module->pub.base);
     return true;
 }
 
-bool dbg_sym_format(const dbg_ctx *dbg, uint64_t addr, char *buf, size_t cap)
+bool dbg_sym_format(IN const dbg_ctx *dbg, IN uint64_t addr, OUT char *buf, IN size_t cap)
 {
     dbg_symbol symbol;
 
@@ -999,7 +1087,7 @@ bool dbg_sym_format(const dbg_ctx *dbg, uint64_t addr, char *buf, size_t cap)
     return true;
 }
 
-static int compare_name_text(const char *name, const char *text, size_t len)
+static int compare_name_text(IN const char *name, IN const char *text, IN size_t len)
 {
     int order;
 
@@ -1009,7 +1097,8 @@ static int compare_name_text(const char *name, const char *text, size_t len)
     return name[len] ? 1 : 0;
 }
 
-static bool func_addr(const sym_module *module, const char *name, size_t len, uint64_t *addr)
+static bool func_addr(IN const sym_module *module, IN const char *name, IN size_t len,
+                      OUT uint64_t *addr)
 {
     uint32_t low;
     uint32_t high;
@@ -1033,7 +1122,7 @@ static bool func_addr(const sym_module *module, const char *name, size_t len, ui
     return false;
 }
 
-bool dbg_sym_addr(const dbg_ctx *dbg, const char *name, size_t len, uint64_t *addr)
+bool dbg_sym_addr(IN const dbg_ctx *dbg, IN const char *name, IN size_t len, OUT uint64_t *addr)
 {
     const sym_module *module;
     const char       *bang;
@@ -1060,7 +1149,7 @@ bool dbg_sym_addr(const dbg_ctx *dbg, const char *name, size_t len, uint64_t *ad
     return false;
 }
 
-static bool glob_match(const char *pattern, size_t pattern_len, const char *text)
+static bool glob_match(IN const char *pattern, IN size_t pattern_len, IN const char *text)
 {
     const char *star_text;
     size_t      pattern_pos;
@@ -1093,7 +1182,7 @@ static bool glob_match(const char *pattern, size_t pattern_len, const char *text
     return pattern_pos == pattern_len;
 }
 
-int dbg_sym_enum(const dbg_ctx *dbg, const char *pattern, dbg_sym_fn fn, void *user)
+int dbg_sym_enum(IN const dbg_ctx *dbg, IN const char *pattern, IN dbg_sym_fn fn, IN void *user)
 {
     const sym_module *module;
     const sym_func   *func;
@@ -1132,7 +1221,7 @@ int dbg_sym_enum(const dbg_ctx *dbg, const char *pattern, dbg_sym_fn fn, void *u
     return count;
 }
 
-static const char *file_path(const dbg_ctx *dbg, sym_file *file)
+static const char *file_path(IN const dbg_ctx *dbg, IN OUT sym_file *file)
 {
     if (!file->searched) {
         file->resolved = locate(dbg->src_path, file->path);
@@ -1141,7 +1230,7 @@ static const char *file_path(const dbg_ctx *dbg, sym_file *file)
     return file->resolved ? file->resolved : file->path;
 }
 
-bool dbg_source_at(dbg_ctx *dbg, uint64_t addr, dbg_source *out)
+bool dbg_source_at(IN dbg_ctx *dbg, IN uint64_t addr, OUT dbg_source *source)
 {
     sym_module     *module;
     sym_file       *file;
@@ -1158,17 +1247,17 @@ bool dbg_source_at(dbg_ctx *dbg, uint64_t addr, dbg_source *out)
         return false;
     file = &module->files[line->file];
     func = func_at(module, addr);
-    out->module = module->name;
-    out->function = func ? func->name : NULL;
-    out->file = file_path(dbg, file);
-    out->file_found = file->resolved != NULL;
-    out->line = line->line;
-    out->start = line->start;
-    out->end = line->end;
+    source->module = module->name;
+    source->function = func ? func->name : NULL;
+    source->file = file_path(dbg, file);
+    source->file_found = file->resolved != NULL;
+    source->line = line->line;
+    source->start = line->start;
+    source->end = line->end;
     return true;
 }
 
-static const sym_line *first_line_from(const sym_file *source, uint32_t line)
+static const sym_line *first_line_from(IN const sym_file *source, IN uint32_t line)
 {
     uint32_t low;
     uint32_t high;
@@ -1186,7 +1275,8 @@ static const sym_line *first_line_from(const sym_file *source, uint32_t line)
     return low < source->by_line_count ? source->by_line[low] : NULL;
 }
 
-dbg_status dbg_line_addr(dbg_ctx *dbg, const char *file, uint32_t line, uint64_t *addr)
+dbg_status dbg_line_addr(IN OUT dbg_ctx *dbg, IN const char *file, IN uint32_t line,
+                         OUT uint64_t *addr)
 {
     const sym_line *entry;
     const sym_line *best;
@@ -1212,7 +1302,7 @@ dbg_status dbg_line_addr(dbg_ctx *dbg, const char *file, uint32_t line, uint64_t
     return DBG_OK;
 }
 
-sym_module *sym_module_at(dbg_ctx *dbg, uint64_t addr)
+sym_module *sym_module_at(IN dbg_ctx *dbg, IN uint64_t addr)
 {
     int index;
 
@@ -1220,12 +1310,12 @@ sym_module *sym_module_at(dbg_ctx *dbg, uint64_t addr)
     return index < 0 ? NULL : &dbg->modules[index];
 }
 
-const sym_func *sym_func_in(const sym_module *module, uint64_t addr)
+const sym_func *sym_func_in(IN const sym_module *module, IN uint64_t addr)
 {
     return func_at(module, addr);
 }
 
-bool sym_line_at(dbg_ctx *dbg, uint64_t addr, sym_line_info *out)
+bool sym_line_at(IN dbg_ctx *dbg, IN uint64_t addr, OUT sym_line_info *line_info)
 {
     const sym_module *module;
     const sym_line   *line;
@@ -1238,15 +1328,15 @@ bool sym_line_at(dbg_ctx *dbg, uint64_t addr, sym_line_info *out)
     line = line_at(module, addr);
     if (!line)
         return false;
-    out->module = module;
-    out->file = line->file;
-    out->line = line->line;
-    out->start = line->start;
-    out->end = line->end;
+    line_info->module = module;
+    line_info->file = line->file;
+    line_info->line = line->line;
+    line_info->start = line->start;
+    line_info->end = line->end;
     return true;
 }
 
-uint64_t sym_func_start(dbg_ctx *dbg, uint64_t addr)
+uint64_t sym_func_start(IN dbg_ctx *dbg, IN uint64_t addr)
 {
     const sym_func *func;
     int             index;

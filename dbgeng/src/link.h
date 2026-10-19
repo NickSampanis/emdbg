@@ -9,7 +9,8 @@
 
 #define LINK_MAX_PAYLOAD  0x10000u
 
-typedef void (*link_event_fn)(void *user, uint16_t type, const uint8_t *payload, uint32_t len);
+typedef void (*link_event_fn)(IN void *user, IN uint16_t type, IN const uint8_t *payload,
+                              IN uint32_t len);
 
 typedef struct dbg_link {
     plat_sock     sock;
@@ -23,14 +24,18 @@ typedef struct dbg_link {
     void         *user;
 } dbg_link;
 
-dbg_status link_open(dbg_link *link, const char *host, uint16_t port, uint32_t timeout_ms,
-                     link_event_fn on_event, void *user);
-void       link_close(dbg_link *link);
+dbg_status link_open(OUT dbg_link *link, IN const char *host, IN uint16_t port,
+                     IN uint32_t timeout_ms, IN link_event_fn on_event, IN void *user);
+void       link_close(IN OUT dbg_link *link);
 
-dbg_status link_call(dbg_link *link, uint16_t type, const void *req, uint32_t req_len,
-                     const void *tail, uint32_t tail_len, void *reply, uint32_t cap,
-                     uint32_t *reply_len, uint32_t timeout_ms);
+dbg_status link_call(IN OUT dbg_link *link, IN uint16_t type, IN const void *req,
+                     IN uint32_t req_len, IN const void *tail, IN uint32_t tail_len,
+                     OPT_OUT void *reply, IN uint32_t cap, OPT_OUT uint32_t *reply_len,
+                     IN uint32_t timeout_ms);
+dbg_status link_call_alloc(IN OUT dbg_link *link, IN uint16_t type, IN const void *req,
+                           IN uint32_t req_len, IN const void *tail, IN uint32_t tail_len,
+                           OUT uint8_t **reply, OUT uint32_t *reply_len, IN uint32_t timeout_ms);
 
-void       link_pump(dbg_link *link, uint32_t timeout_ms);
+void       link_pump(IN OUT dbg_link *link, IN uint32_t timeout_ms);
 
 #endif

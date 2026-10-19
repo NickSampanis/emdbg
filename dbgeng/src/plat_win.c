@@ -20,7 +20,7 @@ void plat_net_cleanup(void)
     WSACleanup();
 }
 
-static int wait_connected(SOCKET sock, uint32_t timeout_ms)
+static int wait_connected(IN SOCKET sock, IN uint32_t timeout_ms)
 {
     fd_set         write_set;
     fd_set         error_set;
@@ -43,7 +43,7 @@ static int wait_connected(SOCKET sock, uint32_t timeout_ms)
     return 0;
 }
 
-plat_sock plat_tcp_connect(const char *host, uint16_t port, uint32_t timeout_ms)
+plat_sock plat_tcp_connect(IN const char *host, IN uint16_t port, IN uint32_t timeout_ms)
 {
     struct addrinfo  hints;
     struct addrinfo *results;
@@ -84,7 +84,7 @@ plat_sock plat_tcp_connect(const char *host, uint16_t port, uint32_t timeout_ms)
     return sock == INVALID_SOCKET ? PLAT_SOCK_INVALID : (plat_sock)sock;
 }
 
-int plat_sock_send(plat_sock sock, const void *buf, uint32_t len)
+int plat_sock_send(IN plat_sock sock, IN const void *buf, IN uint32_t len)
 {
     const char *data;
     int         sent;
@@ -100,7 +100,7 @@ int plat_sock_send(plat_sock sock, const void *buf, uint32_t len)
     return 0;
 }
 
-int plat_sock_recv(plat_sock sock, void *buf, uint32_t len, uint32_t timeout_ms)
+int plat_sock_recv(IN plat_sock sock, OUT void *buf, IN uint32_t len, IN uint32_t timeout_ms)
 {
     fd_set         read_set;
     struct timeval timeout;
@@ -119,7 +119,7 @@ int plat_sock_recv(plat_sock sock, void *buf, uint32_t len, uint32_t timeout_ms)
     return result > 0 ? result : -1;
 }
 
-void plat_sock_close(plat_sock sock)
+void plat_sock_close(IN plat_sock sock)
 {
     if (sock != PLAT_SOCK_INVALID)
         closesocket((SOCKET)sock);
@@ -130,7 +130,7 @@ uint64_t plat_time_ms(void)
     return GetTickCount64();
 }
 
-int plat_list_dir(const char *dir, plat_dir_fn fn, void *user)
+int plat_list_dir(IN const char *dir, IN plat_dir_fn fn, IN void *user)
 {
     WIN32_FIND_DATAA find_data;
     HANDLE           find;

@@ -8,7 +8,7 @@
 
 #define CONNECT_TIMEOUT_MS  3000u
 
-void dbg_out(dbg_ctx *dbg, dbg_out_kind kind, const char *fmt, ...)
+void dbg_out(IN dbg_ctx *dbg, IN dbg_out_kind kind, IN const char *fmt, ...)
 {
     char    text[1024];
     va_list arg_list;
@@ -21,7 +21,7 @@ void dbg_out(dbg_ctx *dbg, dbg_out_kind kind, const char *fmt, ...)
     dbg->cb.output(dbg->cb.user, kind, text);
 }
 
-static void emit(dbg_ctx *dbg, dbg_event_kind kind)
+static void emit(IN dbg_ctx *dbg, IN dbg_event_kind kind)
 {
     dbg_event event;
 
@@ -39,7 +39,7 @@ static void emit(dbg_ctx *dbg, dbg_event_kind kind)
     dbg->cb.event(dbg->cb.user, &event);
 }
 
-const char *dbg_status_str(dbg_status status)
+const char *dbg_status_str(IN dbg_status status)
 {
     switch (status) {
         case DBG_OK:
@@ -68,7 +68,7 @@ const char *dbg_status_str(dbg_status status)
     return "?";
 }
 
-static void *block_ptr(em_x86_regs *regs, uint32_t id)
+static void *block_ptr(IN em_x86_regs *regs, IN uint32_t id)
 {
     switch (id) {
         case EM_RB_X86_CORE:
@@ -87,7 +87,8 @@ static void *block_ptr(em_x86_regs *regs, uint32_t id)
     return NULL;
 }
 
-static dbg_status parse_blocks(em_x86_regs *regs, const uint8_t *payload, uint32_t len)
+static dbg_status parse_blocks(IN OUT em_x86_regs *regs, IN const uint8_t *payload,
+                               IN uint32_t len)
 {
     em_rb_hdr block_hdr;
     uint32_t  pos;
@@ -112,7 +113,7 @@ static dbg_status parse_blocks(em_x86_regs *regs, const uint8_t *payload, uint32
     return pos == len ? DBG_OK : DBG_E_PROTOCOL;
 }
 
-static dbg_cpu_mode cpu_mode_of(const em_x86_regs *regs, dbg_cpu_mode fallback)
+static dbg_cpu_mode cpu_mode_of(IN const em_x86_regs *regs, IN dbg_cpu_mode fallback)
 {
     if (!(regs->valid & EM_RB_BIT(EM_RB_X86_CTRL)) || !(regs->valid & EM_RB_BIT(EM_RB_X86_SEG)))
         return fallback;
@@ -123,9 +124,9 @@ static dbg_cpu_mode cpu_mode_of(const em_x86_regs *regs, dbg_cpu_mode fallback)
     return EM_SEG_DB(regs->seg.cs.attr) ? DBG_MODE_PROT32 : DBG_MODE_PROT16;
 }
 
-static void process_stop(dbg_ctx *dbg);
+static void process_stop(IN OUT dbg_ctx *dbg);
 
-static void on_stopped(dbg_ctx *dbg, const uint8_t *payload, uint32_t len)
+static void on_stopped(IN OUT dbg_ctx *dbg, IN const uint8_t *payload, IN uint32_t len)
 {
     em_stopped stopped;
 
@@ -142,7 +143,7 @@ static void on_stopped(dbg_ctx *dbg, const uint8_t *payload, uint32_t len)
     dbg->stop_raw = true;
 }
 
-static void on_output(dbg_ctx *dbg, const uint8_t *payload, uint32_t len)
+static void on_output(IN dbg_ctx *dbg, IN const uint8_t *payload, IN uint32_t len)
 {
     char     text[1024];
     uint32_t chunk;
@@ -158,7 +159,7 @@ static void on_output(dbg_ctx *dbg, const uint8_t *payload, uint32_t len)
     }
 }
 
-static void on_event(void *user, uint16_t type, const uint8_t *payload, uint32_t len)
+static void on_event(IN void *user, IN uint16_t type, IN const uint8_t *payload, IN uint32_t len)
 {
     dbg_ctx *dbg;
 
@@ -175,7 +176,7 @@ static void on_event(void *user, uint16_t type, const uint8_t *payload, uint32_t
     }
 }
 
-static dbg_status check_link(dbg_ctx *dbg, dbg_status status)
+static dbg_status check_link(IN OUT dbg_ctx *dbg, IN dbg_status status)
 {
     if (!dbg->link.open) {
         if (dbg->state != DBG_STATE_DISCONNECTED) {
@@ -185,6 +186,7 @@ static dbg_status check_link(dbg_ctx *dbg, dbg_status status)
             dbg->stop_raw = false;
             bp_forget_planted(dbg);
             unwind_forget(dbg);
+            snap_forget(dbg);
             dbg_out(dbg, DBG_OUT_ERROR, "connection to the target was lost\n");
             emit(dbg, DBG_EV_DISCONNECTED);
         }
@@ -194,12 +196,12 @@ static dbg_status check_link(dbg_ctx *dbg, dbg_status status)
     return status;
 }
 
-dbg_status dbg_finish(dbg_ctx *dbg, dbg_status status)
+dbg_status dbg_finish(IN OUT dbg_ctx *dbg, IN dbg_status status)
 {
     return check_link(dbg, status);
 }
 
-static dbg_status require_stopped(const dbg_ctx *dbg)
+static dbg_status require_stopped(IN const dbg_ctx *dbg)
 {
     if (dbg->state == DBG_STATE_DISCONNECTED)
         return DBG_E_DISCONNECTED;
@@ -208,7 +210,7 @@ static dbg_status require_stopped(const dbg_ctx *dbg)
     return DBG_OK;
 }
 
-static void wait_stopped(dbg_ctx *dbg, uint32_t timeout_ms)
+static void wait_stopped(IN OUT dbg_ctx *dbg, IN uint32_t timeout_ms)
 {
     uint64_t deadline;
     uint64_t now;
@@ -222,7 +224,7 @@ static void wait_stopped(dbg_ctx *dbg, uint32_t timeout_ms)
     }
 }
 
-dbg_ctx *dbg_create(const dbg_callbacks *callbacks)
+dbg_ctx *dbg_create(OPT_IN const dbg_callbacks *callbacks)
 {
     dbg_ctx *dbg;
 
@@ -246,7 +248,7 @@ dbg_ctx *dbg_create(const dbg_callbacks *callbacks)
     return dbg;
 }
 
-void dbg_destroy(dbg_ctx *dbg)
+void dbg_destroy(OPT_IN dbg_ctx *dbg)
 {
     if (!dbg)
         return;
@@ -255,11 +257,12 @@ void dbg_destroy(dbg_ctx *dbg)
     free(dbg->scratch);
     sym_free_all(dbg);
     unwind_forget(dbg);
+    snap_forget(dbg);
     free(dbg);
     plat_net_cleanup();
 }
 
-dbg_status dbg_connect(dbg_ctx *dbg, const char *host, uint16_t port)
+dbg_status dbg_connect(IN OUT dbg_ctx *dbg, IN const char *host, IN uint16_t port)
 {
     em_hello_req hello_req;
     uint32_t     reply_len;
@@ -303,10 +306,12 @@ dbg_status dbg_connect(dbg_ctx *dbg, const char *host, uint16_t port)
             host, (unsigned)port, dbg->target.cpu_count);
     emit(dbg, DBG_EV_CONNECTED);
     bp_plant_pending(dbg);
+    if (dbg_target_supports(dbg, EM_CMD_SNAP_LIST))
+        dbg_snap_list(dbg);
     return check_link(dbg, DBG_OK);
 }
 
-void dbg_disconnect(dbg_ctx *dbg)
+void dbg_disconnect(IN OUT dbg_ctx *dbg)
 {
     bool was_connected;
 
@@ -320,11 +325,12 @@ void dbg_disconnect(dbg_ctx *dbg)
     dbg->stop_raw = false;
     bp_forget_planted(dbg);
     unwind_forget(dbg);
+    snap_forget(dbg);
     if (was_connected)
         emit(dbg, DBG_EV_DISCONNECTED);
 }
 
-void dbg_poll(dbg_ctx *dbg)
+void dbg_poll(IN OUT dbg_ctx *dbg)
 {
     if (!dbg->link.open) {
         check_link(dbg, DBG_OK);
@@ -334,17 +340,17 @@ void dbg_poll(dbg_ctx *dbg)
     check_link(dbg, DBG_OK);
 }
 
-dbg_state dbg_get_state(const dbg_ctx *dbg)
+dbg_state dbg_get_state(IN const dbg_ctx *dbg)
 {
     return dbg->state;
 }
 
-const em_hello_rep *dbg_target(const dbg_ctx *dbg)
+const em_hello_rep *dbg_target(IN const dbg_ctx *dbg)
 {
     return dbg->have_target ? &dbg->target : NULL;
 }
 
-bool dbg_target_supports(const dbg_ctx *dbg, em_cmd cmd)
+bool dbg_target_supports(IN const dbg_ctx *dbg, IN em_cmd cmd)
 {
     uint32_t id;
 
@@ -353,19 +359,19 @@ bool dbg_target_supports(const dbg_ctx *dbg, em_cmd cmd)
            (dbg->target.commands[id / 64] & (1ull << (id % 64))) != 0;
 }
 
-uint16_t dbg_current_cpu(const dbg_ctx *dbg)
+uint16_t dbg_current_cpu(IN const dbg_ctx *dbg)
 {
     return dbg->cpu;
 }
 
-const em_x86_regs *dbg_regs(const dbg_ctx *dbg)
+const em_x86_regs *dbg_regs(IN const dbg_ctx *dbg)
 {
     if (dbg->state != DBG_STATE_STOPPED || !(dbg->regs.valid & EM_RB_BIT(EM_RB_X86_CORE)))
         return NULL;
     return &dbg->regs;
 }
 
-dbg_status dbg_fetch_regs(dbg_ctx *dbg, uint32_t blocks)
+dbg_status dbg_fetch_regs(IN OUT dbg_ctx *dbg, IN uint32_t blocks)
 {
     em_regs_req regs_req;
     uint32_t    reply_len;
@@ -384,7 +390,7 @@ dbg_status dbg_fetch_regs(dbg_ctx *dbg, uint32_t blocks)
     return check_link(dbg, status);
 }
 
-dbg_status regs_put_raw(dbg_ctx *dbg, uint32_t block)
+dbg_status regs_put_raw(IN OUT dbg_ctx *dbg, IN uint32_t block)
 {
     struct {
         em_regs_req req;
@@ -410,13 +416,13 @@ dbg_status regs_put_raw(dbg_ctx *dbg, uint32_t block)
                      NULL, DBG_CALL_TIMEOUT_MS);
 }
 
-dbg_status dbg_put_regs(dbg_ctx *dbg, uint32_t block)
+dbg_status dbg_put_regs(IN OUT dbg_ctx *dbg, IN uint32_t block)
 {
     return check_link(dbg, regs_put_raw(dbg, block));
 }
 
-dbg_status mem_read_raw(dbg_ctx *dbg, uint8_t space, uint64_t addr, void *buf, uint32_t len,
-                        uint32_t *done)
+dbg_status mem_read_raw(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t addr, OUT void *buf,
+                        IN uint32_t len, OPT_OUT uint32_t *done)
 {
     em_mem_req mem_req;
     uint32_t   total;
@@ -449,8 +455,8 @@ dbg_status mem_read_raw(dbg_ctx *dbg, uint8_t space, uint64_t addr, void *buf, u
     return status;
 }
 
-dbg_status mem_write_raw(dbg_ctx *dbg, uint8_t space, uint64_t addr, const void *buf,
-                         uint32_t len)
+dbg_status mem_write_raw(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t addr,
+                         IN const void *buf, IN uint32_t len)
 {
     em_mem_req mem_req;
     uint32_t   total;
@@ -479,8 +485,8 @@ dbg_status mem_write_raw(dbg_ctx *dbg, uint8_t space, uint64_t addr, const void 
     return status;
 }
 
-dbg_status dbg_read_mem(dbg_ctx *dbg, uint8_t space, uint64_t addr, void *buf, uint32_t len,
-                        uint32_t *done)
+dbg_status dbg_read_mem(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t addr, OUT void *buf,
+                        IN uint32_t len, OPT_OUT uint32_t *done)
 {
     uint32_t   read_len;
     dbg_status status;
@@ -494,8 +500,8 @@ dbg_status dbg_read_mem(dbg_ctx *dbg, uint8_t space, uint64_t addr, void *buf, u
     return check_link(dbg, status);
 }
 
-dbg_status dbg_write_mem(dbg_ctx *dbg, uint8_t space, uint64_t addr, const void *buf,
-                         uint32_t len, uint32_t *done)
+dbg_status dbg_write_mem(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t addr,
+                         IN const void *buf, IN uint32_t len, OPT_OUT uint32_t *done)
 {
     uint8_t   *copy;
     dbg_status status;
@@ -518,7 +524,7 @@ dbg_status dbg_write_mem(dbg_ctx *dbg, uint8_t space, uint64_t addr, const void 
     return check_link(dbg, status);
 }
 
-dbg_status resume_raw(dbg_ctx *dbg)
+dbg_status resume_raw(IN OUT dbg_ctx *dbg)
 {
     em_empty   empty_req;
     dbg_status status;
@@ -533,7 +539,7 @@ dbg_status resume_raw(dbg_ctx *dbg)
     return status;
 }
 
-dbg_status step_raw(dbg_ctx *dbg)
+dbg_status step_raw(IN OUT dbg_ctx *dbg)
 {
     em_step_req step_req;
     dbg_status  status;
@@ -550,7 +556,7 @@ dbg_status step_raw(dbg_ctx *dbg)
     return dbg->state == DBG_STATE_STOPPED ? DBG_OK : DBG_E_TIMEOUT;
 }
 
-dbg_status dbg_continue(dbg_ctx *dbg)
+dbg_status dbg_continue(IN OUT dbg_ctx *dbg)
 {
     bool       stepped;
     bp_entry  *at_pc;
@@ -578,7 +584,7 @@ dbg_status dbg_continue(dbg_ctx *dbg)
     return check_link(dbg, status);
 }
 
-dbg_status dbg_step(dbg_ctx *dbg)
+dbg_status dbg_step(IN OUT dbg_ctx *dbg)
 {
     bool       stepped;
     dbg_status status;
@@ -594,7 +600,7 @@ dbg_status dbg_step(dbg_ctx *dbg)
     return check_link(dbg, status);
 }
 
-dbg_status dbg_pause(dbg_ctx *dbg)
+dbg_status dbg_pause(IN OUT dbg_ctx *dbg)
 {
     em_empty   empty_req;
     dbg_status status;
@@ -611,7 +617,8 @@ dbg_status dbg_pause(dbg_ctx *dbg)
     return check_link(dbg, status);
 }
 
-dbg_status dbg_translate(dbg_ctx *dbg, uint64_t va, uint64_t *pa, uint32_t *flags)
+dbg_status dbg_translate(IN OUT dbg_ctx *dbg, IN uint64_t va, OUT uint64_t *pa,
+                         OPT_OUT uint32_t *flags)
 {
     em_xlate_req xlate_req;
     em_xlate_rep xlate_rep;
@@ -637,7 +644,7 @@ dbg_status dbg_translate(dbg_ctx *dbg, uint64_t va, uint64_t *pa, uint32_t *flag
     return check_link(dbg, status);
 }
 
-dbg_status dbg_monitor(dbg_ctx *dbg, const char *cmd)
+dbg_status dbg_monitor(IN OUT dbg_ctx *dbg, IN const char *cmd)
 {
     em_empty   empty_req;
     uint32_t   reply_len;
@@ -659,12 +666,12 @@ dbg_status dbg_monitor(dbg_ctx *dbg, const char *cmd)
     return check_link(dbg, status);
 }
 
-dbg_cpu_mode dbg_get_cpu_mode(const dbg_ctx *dbg)
+dbg_cpu_mode dbg_get_cpu_mode(IN const dbg_ctx *dbg)
 {
     return dbg->mode;
 }
 
-uint64_t dbg_pc(const dbg_ctx *dbg)
+uint64_t dbg_pc(IN const dbg_ctx *dbg)
 {
     const em_x86_regs *regs;
 
@@ -683,7 +690,7 @@ uint64_t dbg_pc(const dbg_ctx *dbg)
     return (regs->seg.cs.base + (uint16_t)regs->core.rip) & 0xFFFFFFFFull;
 }
 
-static void process_stop(dbg_ctx *dbg)
+static void process_stop(IN OUT dbg_ctx *dbg)
 {
     plan_result result;
 
@@ -708,19 +715,36 @@ static void process_stop(dbg_ctx *dbg)
     }
 }
 
-void dbg_emit(dbg_ctx *dbg, dbg_event_kind kind)
+void dbg_emit(IN dbg_ctx *dbg, IN dbg_event_kind kind)
 {
     emit(dbg, kind);
 }
 
-uint64_t dbg_stack_pointer(const dbg_ctx *dbg)
+void dbg_target_replaced(IN OUT dbg_ctx *dbg)
+{
+    bp_forget_planted(dbg);
+    unwind_forget(dbg);
+    dbg->stop_generation++;
+    dbg->frame_index = 0;
+    dbg->regs.valid = 0;
+    if (dbg_fetch_regs(dbg, EM_RB_STOPPED_SET & dbg->target.regblocks) == DBG_OK)
+        dbg->mode = cpu_mode_of(&dbg->regs, dbg->mode);
+    bp_plant_pending(dbg);
+    memset(&dbg->last_stop, 0, sizeof dbg->last_stop);
+    dbg->last_stop.cpu = dbg->cpu;
+    dbg->last_stop.reason = EM_STOP_PAUSE;
+    if (dbg->link.open && dbg->state == DBG_STATE_STOPPED)
+        emit(dbg, DBG_EV_STOPPED);
+}
+
+uint64_t dbg_stack_pointer(IN const dbg_ctx *dbg)
 {
     if (dbg->mode == DBG_MODE_LONG64)
         return dbg->regs.core.rsp;
     return (uint32_t)dbg->regs.core.rsp;
 }
 
-void dbg_settle(dbg_ctx *dbg, uint32_t timeout_ms)
+void dbg_settle(IN OUT dbg_ctx *dbg, IN uint32_t timeout_ms)
 {
     uint64_t deadline;
     uint64_t now;
@@ -740,7 +764,8 @@ void dbg_settle(dbg_ctx *dbg, uint32_t timeout_ms)
     }
 }
 
-static dbg_status run_to(dbg_ctx *dbg, uint64_t pc, uint64_t target, uint64_t step_out_sp)
+static dbg_status run_to(IN OUT dbg_ctx *dbg, IN uint64_t pc, IN uint64_t target,
+                         IN uint64_t step_out_sp)
 {
     dbg_status status;
 
@@ -764,7 +789,7 @@ static dbg_status run_to(dbg_ctx *dbg, uint64_t pc, uint64_t target, uint64_t st
     return check_link(dbg, DBG_OK);
 }
 
-dbg_status dbg_step_over(dbg_ctx *dbg)
+dbg_status dbg_step_over(IN OUT dbg_ctx *dbg)
 {
     dbg_insn   insn;
     uint8_t    code[15];
@@ -790,7 +815,7 @@ dbg_status dbg_step_over(dbg_ctx *dbg)
     return run_to(dbg, pc, next, 0);
 }
 
-dbg_status dbg_step_out(dbg_ctx *dbg)
+dbg_status dbg_step_out(IN OUT dbg_ctx *dbg)
 {
     uint64_t   cfa;
     uint64_t   return_addr;

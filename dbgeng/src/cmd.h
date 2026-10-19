@@ -13,12 +13,12 @@ typedef struct cmd_args {
     char        err[160];
 } cmd_args;
 
-dbg_status cmd_fail(cmd_args *args, const char *at, const char *fmt, ...);
+dbg_status cmd_fail(IN OUT cmd_args *args, OPT_IN const char *at, IN const char *fmt, ...);
 
-void       cmd_skip_ws(cmd_args *args);
-int        cmd_at_end(cmd_args *args);
+void       cmd_skip_ws(IN OUT cmd_args *args);
+int        cmd_at_end(IN OUT cmd_args *args);
 
-dbg_status expr_eval(dbg_ctx *dbg, cmd_args *args, uint64_t *out);
+dbg_status expr_eval(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint64_t *number);
 
 typedef struct reg_def {
     const char *name;
@@ -27,11 +27,11 @@ typedef struct reg_def {
     uint16_t    offset;
 } reg_def;
 
-const reg_def *reg_find(const char *name, size_t len);
+const reg_def *reg_find(IN const char *name, IN size_t len);
 
-dbg_status     value_dx(dbg_ctx *dbg, cmd_args *args);
-dbg_status     value_dv(dbg_ctx *dbg);
-uint64_t       reg_get(const em_x86_regs *regs, const reg_def *reg);
-void           reg_set(em_x86_regs *regs, const reg_def *reg, uint64_t value);
+dbg_status     value_dx(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args);
+dbg_status     value_dv(IN OUT dbg_ctx *dbg);
+uint64_t       reg_get(IN const em_x86_regs *regs, IN const reg_def *reg);
+void           reg_set(IN OUT em_x86_regs *regs, IN const reg_def *reg, IN uint64_t value);
 
 #endif

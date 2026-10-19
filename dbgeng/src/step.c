@@ -6,7 +6,7 @@
 #define PLAN_SCAN_INSNS  64u
 #define PLAN_MAX_STEPS   100000u
 
-static bool decode_at(dbg_ctx *dbg, uint64_t addr, dbg_insn *insn)
+static bool decode_at(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_insn *insn)
 {
     uint8_t  code[15];
     uint32_t read_len;
@@ -19,7 +19,7 @@ static bool decode_at(dbg_ctx *dbg, uint64_t addr, dbg_insn *insn)
     return disasm_decode(dbg->mode, addr, code, read_len, insn, NULL);
 }
 
-static uint64_t scan_ahead(dbg_ctx *dbg, uint64_t pc)
+static uint64_t scan_ahead(IN OUT dbg_ctx *dbg, IN uint64_t pc)
 {
     dbg_insn insn;
     uint64_t addr;
@@ -36,13 +36,13 @@ static uint64_t scan_ahead(dbg_ctx *dbg, uint64_t pc)
     return addr;
 }
 
-static bool same_line(const sym_line_info *left, const sym_line_info *right)
+static bool same_line(IN const sym_line_info *left, IN const sym_line_info *right)
 {
     return left->module == right->module && left->file == right->file &&
            left->line == right->line;
 }
 
-static bool line_continues(dbg_ctx *dbg, uint64_t pc)
+static bool line_continues(IN OUT dbg_ctx *dbg, IN uint64_t pc)
 {
     step_plan    *plan;
     sym_line_info now;
@@ -68,7 +68,7 @@ static bool line_continues(dbg_ctx *dbg, uint64_t pc)
     return true;
 }
 
-static plan_result plan_step(dbg_ctx *dbg)
+static plan_result plan_step(IN OUT dbg_ctx *dbg)
 {
     bool       stepped;
     dbg_status status;
@@ -88,7 +88,8 @@ static plan_result plan_step(dbg_ctx *dbg)
     return PLAN_LOOP;
 }
 
-static plan_result plan_resume(dbg_ctx *dbg, uint64_t target, uint8_t wait, uint64_t return_sp)
+static plan_result plan_resume(IN OUT dbg_ctx *dbg, IN uint64_t target, IN uint8_t wait,
+                               IN uint64_t return_sp)
 {
     dbg_status status;
 
@@ -108,12 +109,12 @@ static plan_result plan_resume(dbg_ctx *dbg, uint64_t target, uint8_t wait, uint
     return PLAN_RESUMED;
 }
 
-static bool steps_into(const step_plan *plan)
+static bool steps_into(IN const step_plan *plan)
 {
     return plan->kind == PLAN_LINE && plan->into && !plan->in_gap;
 }
 
-static plan_result plan_advance(dbg_ctx *dbg)
+static plan_result plan_advance(IN OUT dbg_ctx *dbg)
 {
     step_plan  *plan;
     dbg_insn    insn;
@@ -137,7 +138,7 @@ static plan_result plan_advance(dbg_ctx *dbg)
         known = decode_at(dbg, pc, &insn);
         if (known && insn.flow == DBG_FLOW_NONE) {
             target = scan_ahead(dbg, pc);
-            if (target != pc)
+            if (target != pc && target != pc + insn.len)
                 return plan_resume(dbg, target, WAIT_TARGET, 0);
         }
         if (known && !at_start) {
@@ -156,7 +157,7 @@ static plan_result plan_advance(dbg_ctx *dbg)
     }
 }
 
-static plan_result plan_finish(dbg_ctx *dbg, plan_result result)
+static plan_result plan_finish(IN OUT dbg_ctx *dbg, IN plan_result result)
 {
     if (result != PLAN_RESUMED) {
         dbg->plan.kind = PLAN_NONE;
@@ -165,13 +166,13 @@ static plan_result plan_finish(dbg_ctx *dbg, plan_result result)
     return result;
 }
 
-void step_plan_cancel(dbg_ctx *dbg)
+void step_plan_cancel(IN OUT dbg_ctx *dbg)
 {
     dbg->plan.kind = PLAN_NONE;
     dbg->plan.wait = WAIT_NONE;
 }
 
-plan_result step_plan_on_stop(dbg_ctx *dbg)
+plan_result step_plan_on_stop(IN OUT dbg_ctx *dbg)
 {
     step_plan  *plan;
     plan_result result;
@@ -192,7 +193,7 @@ plan_result step_plan_on_stop(dbg_ctx *dbg)
     return plan_finish(dbg, result);
 }
 
-static dbg_status plan_start(dbg_ctx *dbg)
+static dbg_status plan_start(IN OUT dbg_ctx *dbg)
 {
     plan_result result;
 
@@ -214,7 +215,7 @@ static dbg_status plan_start(dbg_ctx *dbg)
     return dbg_finish(dbg, dbg->plan.status);
 }
 
-static dbg_status plan_begin(dbg_ctx *dbg, uint8_t kind)
+static dbg_status plan_begin(IN OUT dbg_ctx *dbg, IN uint8_t kind)
 {
     if (dbg->state == DBG_STATE_DISCONNECTED)
         return DBG_E_DISCONNECTED;
@@ -226,7 +227,7 @@ static dbg_status plan_begin(dbg_ctx *dbg, uint8_t kind)
     return DBG_OK;
 }
 
-dbg_status dbg_step_line(dbg_ctx *dbg, bool into)
+dbg_status dbg_step_line(IN OUT dbg_ctx *dbg, IN bool into)
 {
     sym_line_info line;
     dbg_status    status;
@@ -243,7 +244,7 @@ dbg_status dbg_step_line(dbg_ctx *dbg, bool into)
     return plan_start(dbg);
 }
 
-dbg_status dbg_step_to_call(dbg_ctx *dbg)
+dbg_status dbg_step_to_call(IN OUT dbg_ctx *dbg)
 {
     dbg_status status;
 
@@ -254,7 +255,7 @@ dbg_status dbg_step_to_call(dbg_ctx *dbg)
     return plan_start(dbg);
 }
 
-dbg_status dbg_step_to_branch(dbg_ctx *dbg)
+dbg_status dbg_step_to_branch(IN OUT dbg_ctx *dbg)
 {
     dbg_status status;
 
@@ -265,12 +266,12 @@ dbg_status dbg_step_to_branch(dbg_ctx *dbg)
     return plan_start(dbg);
 }
 
-void dbg_set_source_step(dbg_ctx *dbg, bool on)
+void dbg_set_source_step(IN OUT dbg_ctx *dbg, IN bool on)
 {
     dbg->source_step = on;
 }
 
-bool dbg_get_source_step(const dbg_ctx *dbg)
+bool dbg_get_source_step(IN const dbg_ctx *dbg)
 {
     return dbg->source_step;
 }

@@ -52,7 +52,7 @@ static const gpr_alias gpr_aliases[] = {
     { "r15", 15, 0, 8 }, { "r15d", 15, 0, 4 }, { "r15w", 15, 0, 2 }, { "r15b", 15, 0, 1 },
 };
 
-int unwind_gpr(const char *name, uint8_t *shift, uint8_t *size)
+int unwind_gpr(IN const char *name, OUT uint8_t *shift, OUT uint8_t *size)
 {
     uint32_t index;
 
@@ -66,7 +66,7 @@ int unwind_gpr(const char *name, uint8_t *shift, uint8_t *size)
     return -1;
 }
 
-static int gpr_index(const char *name)
+static int gpr_index(IN const char *name)
 {
     uint8_t shift;
     uint8_t size;
@@ -76,23 +76,24 @@ static int gpr_index(const char *name)
     return index >= 0 && size == 8 ? index : -1;
 }
 
-static void add_save(unwind_result *out, uint8_t reg, uint8_t base, int64_t offset)
+static void add_save(IN OUT unwind_result *rule, IN uint8_t reg, IN uint8_t base,
+                     IN int64_t offset)
 {
-    if (out->save_count >= UNWIND_MAX_SAVES)
+    if (rule->save_count >= UNWIND_MAX_SAVES)
         return;
-    out->saves[out->save_count].reg = reg;
-    out->saves[out->save_count].base = base;
-    out->saves[out->save_count].offset = offset;
-    out->save_count++;
+    rule->saves[rule->save_count].reg = reg;
+    rule->saves[rule->save_count].base = base;
+    rule->saves[rule->save_count].offset = offset;
+    rule->save_count++;
 }
 
-static uint32_t read_u32(const uint8_t *bytes)
+static uint32_t read_u32(IN const uint8_t *bytes)
 {
     return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 |
            (uint32_t)bytes[3] << 24;
 }
 
-static bool read_target(dbg_ctx *dbg, uint64_t addr, void *buf, uint32_t len)
+static bool read_target(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT void *buf, IN uint32_t len)
 {
     uint32_t   done;
     dbg_status status;
@@ -103,7 +104,7 @@ static bool read_target(dbg_ctx *dbg, uint64_t addr, void *buf, uint32_t len)
     return done == len && (status == DBG_OK || status == DBG_E_PARTIAL);
 }
 
-static bool read_header(dbg_ctx *dbg, uint64_t base, image_header *header)
+static bool read_header(IN OUT dbg_ctx *dbg, IN uint64_t base, OUT image_header *header)
 {
     uint8_t data[HEADER_READ];
 
@@ -111,7 +112,7 @@ static bool read_header(dbg_ctx *dbg, uint64_t base, image_header *header)
            image_parse_header(data, sizeof data, header) && header->format == DBG_IMAGE_PE;
 }
 
-static void drop_image(dbg_ctx *dbg, uint32_t index)
+static void drop_image(IN OUT dbg_ctx *dbg, IN uint32_t index)
 {
     free(dbg->pdata[index].table);
     memmove(&dbg->pdata[index], &dbg->pdata[index + 1],
@@ -119,7 +120,7 @@ static void drop_image(dbg_ctx *dbg, uint32_t index)
     dbg->pdata_count--;
 }
 
-void unwind_forget(dbg_ctx *dbg)
+void unwind_forget(IN OUT dbg_ctx *dbg)
 {
     while (dbg->pdata_count)
         drop_image(dbg, dbg->pdata_count - 1);
@@ -128,7 +129,7 @@ void unwind_forget(dbg_ctx *dbg)
     dbg->no_image_count = 0;
 }
 
-static pdata_image *load_image(dbg_ctx *dbg, uint64_t base)
+static pdata_image *load_image(IN OUT dbg_ctx *dbg, IN uint64_t base)
 {
     image_header header;
     pdata_image *grown;
@@ -158,7 +159,7 @@ static pdata_image *load_image(dbg_ctx *dbg, uint64_t base)
     return image;
 }
 
-static bool known_without_image(dbg_ctx *dbg, uint64_t region)
+static bool known_without_image(IN OUT dbg_ctx *dbg, IN uint64_t region)
 {
     uint32_t index;
 
@@ -172,13 +173,13 @@ static bool known_without_image(dbg_ctx *dbg, uint64_t region)
     return false;
 }
 
-static void remember_no_image(dbg_ctx *dbg, uint64_t region)
+static void remember_no_image(IN OUT dbg_ctx *dbg, IN uint64_t region)
 {
     if (dbg->no_image_count < UNWIND_NO_IMAGE_SLOTS)
         dbg->no_image[dbg->no_image_count++] = region;
 }
 
-static pdata_image *image_for(dbg_ctx *dbg, uint64_t pc)
+static pdata_image *image_for(IN OUT dbg_ctx *dbg, IN uint64_t pc)
 {
     image_header header;
     sym_module  *module;
@@ -206,7 +207,7 @@ static pdata_image *image_for(dbg_ctx *dbg, uint64_t pc)
     module = sym_module_at(dbg, pc);
     base = 0;
     if (module)
-        base = module->pub.base;
+        base = module->bias;
     else if (!image_locate(dbg, pc, &base))
         base = 0;
     image = base ? load_image(dbg, base) : NULL;
@@ -215,7 +216,7 @@ static pdata_image *image_for(dbg_ctx *dbg, uint64_t pc)
     return image && pc < image->end ? image : NULL;
 }
 
-static const uint8_t *find_entry(const pdata_image *image, uint32_t rva)
+static const uint8_t *find_entry(IN const pdata_image *image, IN uint32_t rva)
 {
     const uint8_t *entry;
     uint32_t       low;
@@ -237,7 +238,7 @@ static const uint8_t *find_entry(const pdata_image *image, uint32_t rva)
     return NULL;
 }
 
-static uint32_t code_slots(uint8_t op, uint8_t info)
+static uint32_t code_slots(IN uint8_t op, IN uint8_t info)
 {
     switch (op) {
         case UWOP_ALLOC_LARGE:
@@ -254,13 +255,13 @@ static uint32_t code_slots(uint8_t op, uint8_t info)
     }
 }
 
-static uint16_t code_word(const uint8_t *info, uint32_t slot)
+static uint16_t code_word(IN const uint8_t *info, IN uint32_t slot)
 {
     return (uint16_t)(info[UNWIND_HEADER_SIZE + slot * 2] |
                       info[UNWIND_HEADER_SIZE + slot * 2 + 1] << 8);
 }
 
-static bool frame_pointer_set(const uint8_t *info, uint32_t count, uint32_t prolog_offset)
+static bool frame_pointer_set(IN const uint8_t *info, IN uint32_t count, IN uint32_t prolog_offset)
 {
     uint32_t slot;
     uint16_t code;
@@ -275,8 +276,8 @@ static bool frame_pointer_set(const uint8_t *info, uint32_t count, uint32_t prol
     return false;
 }
 
-static bool apply_codes(dbg_ctx *dbg, const pdata_image *image, uint32_t unwind_rva,
-                        uint32_t prolog_offset, unwind_result *out)
+static bool apply_codes(IN OUT dbg_ctx *dbg, IN const pdata_image *image, IN uint32_t unwind_rva,
+                        IN uint32_t prolog_offset, IN OUT unwind_result *rule)
 {
     uint8_t  info[UNWIND_HEADER_SIZE + 256 * 2 + PDATA_ENTRY_SIZE];
     uint32_t chain;
@@ -322,28 +323,28 @@ static bool apply_codes(dbg_ctx *dbg, const pdata_image *image, uint32_t unwind_
                 return false;
             switch (op) {
                 case UWOP_PUSH_NONVOL:
-                    add_save(out, op_info, out->base, out->offset);
-                    out->offset += 8;
+                    add_save(rule, op_info, rule->base, rule->offset);
+                    rule->offset += 8;
                     break;
                 case UWOP_ALLOC_SMALL:
-                    out->offset += (int64_t)op_info * 8 + 8;
+                    rule->offset += (int64_t)op_info * 8 + 8;
                     break;
                 case UWOP_ALLOC_LARGE:
                     if (op_info == 0)
-                        out->offset += (int64_t)code_word(info, slot + 1) * 8;
+                        rule->offset += (int64_t)code_word(info, slot + 1) * 8;
                     else
-                        out->offset += read_u32(&info[UNWIND_HEADER_SIZE + (slot + 1) * 2]);
+                        rule->offset += read_u32(&info[UNWIND_HEADER_SIZE + (slot + 1) * 2]);
                     break;
                 case UWOP_SET_FPREG:
-                    out->base = frame_reg;
-                    out->offset = -(int64_t)frame_scaled * 16;
+                    rule->base = frame_reg;
+                    rule->offset = -(int64_t)frame_scaled * 16;
                     break;
                 case UWOP_SAVE_NONVOL:
-                    add_save(out, op_info, save_base,
+                    add_save(rule, op_info, save_base,
                              save_offset + (int64_t)code_word(info, slot + 1) * 8);
                     break;
                 case UWOP_SAVE_NONVOL_FAR:
-                    add_save(out, op_info, save_base,
+                    add_save(rule, op_info, save_base,
                              save_offset + read_u32(&info[UNWIND_HEADER_SIZE + (slot + 1) * 2]));
                     break;
                 case UWOP_PUSH_MACHFRAME:
@@ -360,7 +361,7 @@ static bool apply_codes(dbg_ctx *dbg, const pdata_image *image, uint32_t unwind_
     return false;
 }
 
-static bool epilog_rule(const uint8_t *code, uint32_t len, unwind_result *out)
+static bool epilog_rule(IN const uint8_t *code, IN uint32_t len, IN OUT unwind_result *rule)
 {
     epilog_info epilog;
     uint32_t    index;
@@ -372,25 +373,34 @@ static bool epilog_rule(const uint8_t *code, uint32_t len, unwind_result *out)
     base = gpr_index(epilog.base);
     if (base < 0)
         return false;
-    out->base = (uint8_t)base;
-    out->offset = epilog.cfa_offset;
+    rule->base = (uint8_t)base;
+    rule->offset = epilog.cfa_offset;
     for (index = 0; index < epilog.pop_count; index++) {
         reg = gpr_index(epilog.pops[index]);
         if (reg >= 0)
-            add_save(out, (uint8_t)reg, (uint8_t)base, epilog.pop_offsets[index]);
+            add_save(rule, (uint8_t)reg, (uint8_t)base, epilog.pop_offsets[index]);
     }
     return true;
 }
 
-bool unwind_rule(dbg_ctx *dbg, uint64_t pc, uint64_t lookup, unwind_result *out)
+bool unwind_rule(IN OUT dbg_ctx *dbg, IN uint64_t pc, IN uint64_t lookup, OUT unwind_result *rule)
 {
-    pdata_image   *image;
-    const uint8_t *entry;
-    uint8_t        code[EPILOG_READ];
-    uint32_t       rva;
+    const sym_module *module;
+    pdata_image      *image;
+    const uint8_t    *entry;
+    uint8_t           code[EPILOG_READ];
+    uint32_t          rva;
+    bool              covered;
+    bool              found;
 
-    memset(out, 0, sizeof *out);
-    out->base = UNWIND_GPR_SP;
+    module = sym_module_at(dbg, lookup);
+    if (module && module->cfi) {
+        found = cfi_unwind_rule(module, lookup, rule, &covered);
+        if (covered)
+            return found && rule->base < UNWIND_GPRS;
+    }
+    memset(rule, 0, sizeof *rule);
+    rule->base = UNWIND_GPR_SP;
     if (dbg->mode != DBG_MODE_LONG64)
         return false;
     image = image_for(dbg, lookup);
@@ -398,15 +408,15 @@ bool unwind_rule(dbg_ctx *dbg, uint64_t pc, uint64_t lookup, unwind_result *out)
         return false;
     if (read_target(dbg, pc, code, sizeof code)) {
         bp_hide(dbg, pc, code, sizeof code);
-        if (epilog_rule(code, sizeof code, out))
+        if (epilog_rule(code, sizeof code, rule))
             return true;
-        memset(out, 0, sizeof *out);
-        out->base = UNWIND_GPR_SP;
+        memset(rule, 0, sizeof *rule);
+        rule->base = UNWIND_GPR_SP;
     }
     rva = (uint32_t)(lookup - image->base);
     entry = find_entry(image, rva);
-    if (entry && !apply_codes(dbg, image, read_u32(entry + 8), rva - read_u32(entry), out))
+    if (entry && !apply_codes(dbg, image, read_u32(entry + 8), rva - read_u32(entry), rule))
         return false;
-    out->offset += 8;
-    return out->base < UNWIND_GPRS;
+    rule->offset += 8;
+    return rule->base < UNWIND_GPRS;
 }

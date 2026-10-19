@@ -9,7 +9,7 @@
 
 static const char *const dr_names[] = { "dr0", "dr1", "dr2", "dr3" };
 
-static int lower_bound(const dbg_ctx *dbg, uint64_t addr)
+static int lower_bound(IN const dbg_ctx *dbg, IN uint64_t addr)
 {
     int low;
     int high;
@@ -27,7 +27,7 @@ static int lower_bound(const dbg_ctx *dbg, uint64_t addr)
     return low;
 }
 
-static int index_of(const dbg_ctx *dbg, uint32_t id)
+static int index_of(IN const dbg_ctx *dbg, IN uint32_t id)
 {
     int index;
 
@@ -37,7 +37,7 @@ static int index_of(const dbg_ctx *dbg, uint32_t id)
     return -1;
 }
 
-bp_entry *bp_by_id(dbg_ctx *dbg, uint32_t id)
+bp_entry *bp_by_id(IN dbg_ctx *dbg, IN uint32_t id)
 {
     int index;
 
@@ -45,7 +45,7 @@ bp_entry *bp_by_id(dbg_ctx *dbg, uint32_t id)
     return index < 0 ? NULL : &dbg->bps[index];
 }
 
-bp_entry *bp_exec_at(dbg_ctx *dbg, uint64_t addr)
+bp_entry *bp_exec_at(IN dbg_ctx *dbg, IN uint64_t addr)
 {
     int index;
 
@@ -58,7 +58,7 @@ bp_entry *bp_exec_at(dbg_ctx *dbg, uint64_t addr)
     return NULL;
 }
 
-static bool stub_hit(const bp_entry *entry, uint8_t reason, uint64_t addr)
+static bool stub_hit(IN const bp_entry *entry, IN uint8_t reason, IN uint64_t addr)
 {
     if (!entry->pub.planted || entry->impl != BP_IMPL_STUB)
         return false;
@@ -68,7 +68,7 @@ static bool stub_hit(const bp_entry *entry, uint8_t reason, uint64_t addr)
            addr - entry->pub.addr < entry->pub.len;
 }
 
-static bp_entry *stub_hit_at(dbg_ctx *dbg, uint8_t reason, uint64_t addr)
+static bp_entry *stub_hit_at(IN dbg_ctx *dbg, IN uint8_t reason, IN uint64_t addr)
 {
     int index;
 
@@ -80,7 +80,7 @@ static bp_entry *stub_hit_at(dbg_ctx *dbg, uint8_t reason, uint64_t addr)
     return NULL;
 }
 
-static uint64_t *dr_addr(em_x86_regs *regs, int slot)
+static uint64_t *dr_addr(IN em_x86_regs *regs, IN int slot)
 {
     switch (slot) {
         case 0:
@@ -94,7 +94,7 @@ static uint64_t *dr_addr(em_x86_regs *regs, int slot)
     }
 }
 
-static uint64_t dr7_bits(int slot, uint8_t type, uint8_t len)
+static uint64_t dr7_bits(IN int slot, IN uint8_t type, IN uint8_t len)
 {
     uint64_t rw_bits;
     uint64_t len_bits;
@@ -104,7 +104,7 @@ static uint64_t dr7_bits(int slot, uint8_t type, uint8_t len)
     return (1ull << (slot * 2)) | ((rw_bits | (len_bits << 2)) << (16 + slot * 4));
 }
 
-static int dr_free_slot(const dbg_ctx *dbg)
+static int dr_free_slot(IN const dbg_ctx *dbg)
 {
     unsigned used;
     int      index;
@@ -119,14 +119,14 @@ static int dr_free_slot(const dbg_ctx *dbg)
     return -1;
 }
 
-static bool stub_can(const dbg_ctx *dbg, uint8_t type)
+static bool stub_can(IN const dbg_ctx *dbg, IN uint8_t type)
 {
     if (dbg->force_soft_bp || !dbg_target_supports(dbg, EM_CMD_BP_SET))
         return false;
     return type == EM_BP_EXEC || (dbg->target.features & EM_FEAT_HW_WATCH);
 }
 
-dbg_status bp_plant(dbg_ctx *dbg, bp_entry *entry)
+dbg_status bp_plant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
 {
     em_bp_req  bp_req;
     bp_entry  *other;
@@ -185,7 +185,7 @@ dbg_status bp_plant(dbg_ctx *dbg, bp_entry *entry)
     return DBG_OK;
 }
 
-dbg_status bp_unplant(dbg_ctx *dbg, bp_entry *entry)
+dbg_status bp_unplant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
 {
     em_bp_req  bp_req;
 
@@ -220,7 +220,7 @@ dbg_status bp_unplant(dbg_ctx *dbg, bp_entry *entry)
     return DBG_OK;
 }
 
-void bp_plant_pending(dbg_ctx *dbg)
+void bp_plant_pending(IN OUT dbg_ctx *dbg)
 {
     bp_entry  *entry;
     dbg_status status;
@@ -239,7 +239,7 @@ void bp_plant_pending(dbg_ctx *dbg)
     }
 }
 
-void bp_unplant_all(dbg_ctx *dbg)
+void bp_unplant_all(IN OUT dbg_ctx *dbg)
 {
     int index;
 
@@ -248,7 +248,7 @@ void bp_unplant_all(dbg_ctx *dbg)
     bp_unplant(dbg, &dbg->temp_bp);
 }
 
-void bp_forget_planted(dbg_ctx *dbg)
+void bp_forget_planted(IN OUT dbg_ctx *dbg)
 {
     int index;
 
@@ -262,7 +262,7 @@ void bp_forget_planted(dbg_ctx *dbg)
     dbg->plan.kind = PLAN_NONE;
 }
 
-void bp_hide(const dbg_ctx *dbg, uint64_t addr, uint8_t *buf, uint32_t len)
+void bp_hide(IN const dbg_ctx *dbg, IN uint64_t addr, IN OUT uint8_t *buf, IN uint32_t len)
 {
     const bp_entry *entry;
     int             index;
@@ -281,7 +281,7 @@ void bp_hide(const dbg_ctx *dbg, uint64_t addr, uint8_t *buf, uint32_t len)
         buf[entry->pub.addr - addr] = entry->orig;
 }
 
-void bp_mask_write(dbg_ctx *dbg, uint64_t addr, uint8_t *buf, uint32_t len)
+void bp_mask_write(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN OUT uint8_t *buf, IN uint32_t len)
 {
     bp_entry *entry;
     int       index;
@@ -304,7 +304,7 @@ void bp_mask_write(dbg_ctx *dbg, uint64_t addr, uint8_t *buf, uint32_t len)
     }
 }
 
-dbg_status bp_temp_plant(dbg_ctx *dbg, uint64_t addr)
+dbg_status bp_temp_plant(IN OUT dbg_ctx *dbg, IN uint64_t addr)
 {
     if (bp_exec_at(dbg, addr))
         return DBG_OK;
@@ -316,13 +316,19 @@ dbg_status bp_temp_plant(dbg_ctx *dbg, uint64_t addr)
     return bp_plant(dbg, &dbg->temp_bp);
 }
 
-dbg_status bp_lift_at(dbg_ctx *dbg, uint64_t pc)
+static bool liftable(IN const dbg_ctx *dbg, OPT_IN const bp_entry *entry)
+{
+    return entry && entry != &dbg->temp_bp &&
+           (entry->impl == BP_IMPL_SOFT || entry->impl == BP_IMPL_STUB);
+}
+
+dbg_status bp_lift_at(IN OUT dbg_ctx *dbg, IN uint64_t pc)
 {
     bp_entry  *entry;
     dbg_status status;
 
     entry = bp_exec_at(dbg, pc);
-    if (!entry || entry == &dbg->temp_bp || entry->impl != BP_IMPL_SOFT)
+    if (!liftable(dbg, entry))
         return DBG_OK;
     status = bp_unplant(dbg, entry);
     if (status == DBG_OK)
@@ -330,7 +336,7 @@ dbg_status bp_lift_at(dbg_ctx *dbg, uint64_t pc)
     return status;
 }
 
-bool bp_on_stop(dbg_ctx *dbg)
+bool bp_on_stop(IN OUT dbg_ctx *dbg)
 {
     em_stopped *stop;
     bp_entry   *hit;
@@ -408,11 +414,12 @@ bool bp_on_stop(dbg_ctx *dbg)
     return false;
 }
 
-dbg_status bp_step_out_resume(dbg_ctx *dbg)
+dbg_status bp_step_out_resume(IN OUT dbg_ctx *dbg)
 {
     dbg_status status;
 
-    if (dbg->temp_bp.impl == BP_IMPL_SOFT) {
+    if (dbg->temp_bp.pub.planted && dbg->temp_bp.pub.addr == dbg_pc(dbg) &&
+        (dbg->temp_bp.impl == BP_IMPL_SOFT || dbg->temp_bp.impl == BP_IMPL_STUB)) {
         status = bp_unplant(dbg, &dbg->temp_bp);
         if (status == DBG_OK)
             status = step_raw(dbg);
@@ -427,7 +434,7 @@ dbg_status bp_step_out_resume(dbg_ctx *dbg)
     return resume_raw(dbg);
 }
 
-void bp_step_out_abort(dbg_ctx *dbg)
+void bp_step_out_abort(IN OUT dbg_ctx *dbg)
 {
     bp_entry *entry;
 
@@ -441,7 +448,7 @@ void bp_step_out_abort(dbg_ctx *dbg)
     }
 }
 
-dbg_status bp_step_off(dbg_ctx *dbg, bool *stepped)
+dbg_status bp_step_off(IN OUT dbg_ctx *dbg, OUT bool *stepped)
 {
     bp_entry  *entry;
     uint32_t   id;
@@ -450,7 +457,7 @@ dbg_status bp_step_off(dbg_ctx *dbg, bool *stepped)
 
     *stepped = false;
     entry = bp_exec_at(dbg, dbg_pc(dbg));
-    if (!entry || entry == &dbg->temp_bp || entry->impl != BP_IMPL_SOFT)
+    if (!liftable(dbg, entry))
         return DBG_OK;
 
     id = entry->pub.id;
@@ -468,7 +475,8 @@ dbg_status bp_step_off(dbg_ctx *dbg, bool *stepped)
     return status;
 }
 
-dbg_status dbg_bp_add(dbg_ctx *dbg, uint8_t type, uint64_t addr, uint8_t len, uint32_t *id)
+dbg_status dbg_bp_add(IN OUT dbg_ctx *dbg, IN uint8_t type, IN uint64_t addr, IN uint8_t len,
+                      OPT_OUT uint32_t *id)
 {
     bp_entry  *grown;
     bp_entry  *entry;
@@ -528,7 +536,7 @@ dbg_status dbg_bp_add(dbg_ctx *dbg, uint8_t type, uint64_t addr, uint8_t len, ui
     return dbg_finish(dbg, status);
 }
 
-dbg_status dbg_bp_remove(dbg_ctx *dbg, uint32_t id)
+dbg_status dbg_bp_remove(IN OUT dbg_ctx *dbg, IN uint32_t id)
 {
     int        index;
     dbg_status status;
@@ -547,7 +555,7 @@ dbg_status dbg_bp_remove(dbg_ctx *dbg, uint32_t id)
     return dbg_finish(dbg, status == DBG_E_DISCONNECTED ? DBG_OK : status);
 }
 
-dbg_status dbg_bp_enable(dbg_ctx *dbg, uint32_t id, bool enable)
+dbg_status dbg_bp_enable(IN OUT dbg_ctx *dbg, IN uint32_t id, IN bool enable)
 {
     bp_entry  *entry;
     dbg_status status;
@@ -566,17 +574,17 @@ dbg_status dbg_bp_enable(dbg_ctx *dbg, uint32_t id, bool enable)
     return dbg_finish(dbg, status);
 }
 
-int dbg_bp_count(const dbg_ctx *dbg)
+int dbg_bp_count(IN const dbg_ctx *dbg)
 {
     return dbg->bp_count;
 }
 
-const dbg_bp *dbg_bp_get(const dbg_ctx *dbg, int index)
+const dbg_bp *dbg_bp_get(IN const dbg_ctx *dbg, IN int index)
 {
     return index >= 0 && index < dbg->bp_count ? &dbg->bps[index].pub : NULL;
 }
 
-const dbg_bp *dbg_bp_find(const dbg_ctx *dbg, uint64_t addr)
+const dbg_bp *dbg_bp_find(IN const dbg_ctx *dbg, IN uint64_t addr)
 {
     int index;
 
@@ -587,7 +595,7 @@ const dbg_bp *dbg_bp_find(const dbg_ctx *dbg, uint64_t addr)
     return NULL;
 }
 
-const char *dbg_bp_where(const dbg_ctx *dbg, uint32_t id)
+const char *dbg_bp_where(IN const dbg_ctx *dbg, IN uint32_t id)
 {
     int index;
 

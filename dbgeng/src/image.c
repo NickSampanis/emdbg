@@ -1,4 +1,5 @@
 #include "image.h"
+#include "elf.h"
 
 #include <stdbool.h>
 #include <stdlib.h>
@@ -33,6 +34,7 @@
 #define PATTERN_STEP          4u
 #define PATTERN_SPAN          (64u + IMAGE_PATTERN_SIZE)
 #define SECTION_STEP          256u
+#define ELF_BIAS_ALIGNMENT    0x1000u
 
 typedef struct pe_section {
     uint32_t rva;
@@ -55,7 +57,7 @@ typedef struct pe_image {
     uint32_t       reloc_count;
 } pe_image;
 
-typedef void (*reloc_fn)(void *user, uint32_t rva, uint32_t width);
+typedef void (*reloc_fn)(IN void *user, IN uint32_t rva, IN uint32_t width);
 
 typedef struct reloc_mask {
     const pe_image *image;
@@ -68,18 +70,26 @@ typedef struct compiled_pattern {
     uint32_t            min_compared;
 } compiled_pattern;
 
-static uint16_t read_u16(const uint8_t *bytes)
+typedef struct image_area {
+    uint64_t         offset;
+    uint64_t         size;
+    uint64_t         vaddr;
+    uint32_t         alignment;
+    dbg_image_format format;
+} image_area;
+
+static uint16_t read_u16(IN const uint8_t *bytes)
 {
     return (uint16_t)(bytes[0] | bytes[1] << 8);
 }
 
-static uint32_t read_u32(const uint8_t *bytes)
+static uint32_t read_u32(IN const uint8_t *bytes)
 {
     return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 |
            (uint32_t)bytes[3] << 24;
 }
 
-static int compare_u32(const void *left, const void *right)
+static int compare_u32(IN const void *left, IN const void *right)
 {
     uint32_t left_value;
     uint32_t right_value;
@@ -91,7 +101,7 @@ static int compare_u32(const void *left, const void *right)
     return left_value < right_value ? -1 : 1;
 }
 
-static const pe_section *section_of(const pe_image *image, uint32_t rva, uint32_t len)
+static const pe_section *section_of(IN const pe_image *image, IN uint32_t rva, IN uint32_t len)
 {
     const pe_section *section;
     uint32_t          index;
@@ -105,12 +115,13 @@ static const pe_section *section_of(const pe_image *image, uint32_t rva, uint32_
     return NULL;
 }
 
-static const uint8_t *bytes_at(const pe_image *image, const pe_section *section, uint32_t rva)
+static const uint8_t *bytes_at(IN const pe_image *image, IN const pe_section *section,
+                               IN uint32_t rva)
 {
     return image->data + section->raw_offset + (rva - section->rva);
 }
 
-static dbg_status pe_parse(pe_image *image)
+static dbg_status pe_parse(IN OUT pe_image *image)
 {
     const uint8_t *optional;
     const uint8_t *section;
@@ -180,7 +191,7 @@ static dbg_status pe_parse(pe_image *image)
     return DBG_OK;
 }
 
-static uint32_t reloc_width(uint16_t type)
+static uint32_t reloc_width(IN uint16_t type)
 {
     switch (type) {
         case PE_RELOC_HIGH:
@@ -193,7 +204,7 @@ static uint32_t reloc_width(uint16_t type)
     }
 }
 
-static void pe_walk_relocs(const pe_image *image, reloc_fn fn, void *user)
+static void pe_walk_relocs(IN const pe_image *image, IN reloc_fn fn, IN void *user)
 {
     const pe_section *section;
     const uint8_t    *block;
@@ -224,7 +235,7 @@ static void pe_walk_relocs(const pe_image *image, reloc_fn fn, void *user)
     }
 }
 
-static void collect_reloc(void *user, uint32_t rva, uint32_t width)
+static void collect_reloc(IN OUT void *user, IN uint32_t rva, IN uint32_t width)
 {
     pe_image *image;
 
@@ -233,7 +244,7 @@ static void collect_reloc(void *user, uint32_t rva, uint32_t width)
     image->relocs[image->reloc_count++] = rva;
 }
 
-static dbg_status pe_load_relocs(pe_image *image)
+static dbg_status pe_load_relocs(IN OUT pe_image *image)
 {
     if (!image->reloc_size || !section_of(image, image->reloc_rva, image->reloc_size))
         return DBG_OK;
@@ -245,7 +256,7 @@ static dbg_status pe_load_relocs(pe_image *image)
     return DBG_OK;
 }
 
-static void mark_reloc(void *user, uint32_t rva, uint32_t width)
+static void mark_reloc(IN OUT void *user, IN uint32_t rva, IN uint32_t width)
 {
     reloc_mask       *mask;
     const pe_section *section;
@@ -259,12 +270,12 @@ static void mark_reloc(void *user, uint32_t rva, uint32_t width)
     }
 }
 
-static bool is_wildcard(const byte_pattern *pattern, uint32_t index)
+static bool is_wildcard(IN const byte_pattern *pattern, IN uint32_t index)
 {
     return pattern->wildcard && pattern->wildcard[index];
 }
 
-static void compile_pattern(const byte_pattern *pattern, compiled_pattern *compiled)
+static void compile_pattern(IN const byte_pattern *pattern, OUT compiled_pattern *compiled)
 {
     uint32_t index;
     uint32_t usable;
@@ -296,9 +307,9 @@ static void compile_pattern(const byte_pattern *pattern, compiled_pattern *compi
                            : usable / 2 > MATCH_MIN_BYTES ? usable / 2 : MATCH_MIN_BYTES;
 }
 
-static int match_region(const uint8_t *data, const uint8_t *relocated, const pe_section *region,
-                        const compiled_pattern *compiled, uint32_t alignment,
-                        image_match *matches, int count, int max)
+static int match_area(IN const uint8_t *data, OPT_IN const uint8_t *relocated,
+                      IN const image_area *area, IN const compiled_pattern *compiled,
+                      OUT image_match *matches, IN int count, IN int max)
 {
     const byte_pattern *pattern;
     size_t              position;
@@ -309,10 +320,10 @@ static int match_region(const uint8_t *data, const uint8_t *relocated, const pe_
 
     pattern = compiled->pattern;
     anchor = compiled->anchor;
-    if (region->raw_size < pattern->len)
+    if (area->size < pattern->len)
         return count;
-    last = (size_t)region->raw_offset + region->raw_size - pattern->len;
-    for (position = region->raw_offset; position <= last && count < max; position++) {
+    last = (size_t)(area->offset + area->size - pattern->len);
+    for (position = (size_t)area->offset; position <= last && count < max; position++) {
         if (!(relocated && relocated[position + anchor]) &&
             data[position + anchor] != pattern->bytes[anchor])
             continue;
@@ -327,15 +338,67 @@ static int match_region(const uint8_t *data, const uint8_t *relocated, const pe_
         if (index < pattern->len || compared < compiled->min_compared)
             continue;
         matches[count].offset = position;
-        matches[count].rva = region->rva + (uint32_t)(position - region->raw_offset);
-        matches[count].alignment = alignment;
+        matches[count].vaddr = area->vaddr + (position - area->offset);
+        matches[count].rva = (uint32_t)matches[count].vaddr;
+        matches[count].alignment = area->alignment;
+        matches[count].format = area->format;
         count++;
     }
     return count;
 }
 
-int image_match_bytes(const uint8_t *data, size_t size, const byte_pattern *pattern,
-                      image_match *matches, int max)
+static int match_region(IN const uint8_t *data, OPT_IN const uint8_t *relocated,
+                        IN const pe_section *region, IN const compiled_pattern *compiled,
+                        IN uint32_t alignment, OUT image_match *matches, IN int count, IN int max)
+{
+    image_area area;
+
+    area.offset = region->raw_offset;
+    area.size = region->raw_size;
+    area.vaddr = region->rva;
+    area.alignment = alignment;
+    area.format = alignment ? DBG_IMAGE_PE : DBG_IMAGE_NONE;
+    return match_area(data, relocated, &area, compiled, matches, count, max);
+}
+
+static int match_elf(IN const uint8_t *data, IN size_t size, IN const compiled_pattern *compiled,
+                     OUT image_match *matches, IN int max)
+{
+    const elf_segment *segment;
+    elf_file           elf;
+    image_area         area;
+    uint8_t           *relocated;
+    uint32_t           index;
+    int                count;
+    dbg_status         status;
+
+    status = elf_open(data, size, &elf);
+    if (status != DBG_OK)
+        return status == DBG_E_NOMEM ? -1 : 0;
+    status = elf_mark_relocated(&elf, &relocated);
+    if (status != DBG_OK) {
+        elf_close(&elf);
+        return -1;
+    }
+    count = 0;
+    for (index = 0; index < elf.segment_count; index++) {
+        segment = &elf.segments[index];
+        if (!segment->file_size)
+            continue;
+        area.offset = segment->offset;
+        area.size = segment->file_size;
+        area.vaddr = segment->vaddr;
+        area.alignment = ELF_BIAS_ALIGNMENT;
+        area.format = DBG_IMAGE_ELF;
+        count = match_area(data, relocated, &area, compiled, matches, count, max);
+    }
+    free(relocated);
+    elf_close(&elf);
+    return count;
+}
+
+int image_match_bytes(IN const uint8_t *data, IN size_t size, IN const byte_pattern *pattern,
+                      OUT image_match *matches, IN int max)
 {
     compiled_pattern compiled;
     pe_image         image;
@@ -351,6 +414,8 @@ int image_match_bytes(const uint8_t *data, size_t size, const byte_pattern *patt
     compile_pattern(pattern, &compiled);
     if (!compiled.min_compared)
         return 0;
+    if (elf_is_elf(data, size))
+        return match_elf(data, size, &compiled, matches, max);
     image.data = data;
     image.size = size;
     status = pe_parse(&image);
@@ -380,7 +445,7 @@ int image_match_bytes(const uint8_t *data, size_t size, const byte_pattern *patt
     return count;
 }
 
-static bool touches_reloc(const pe_image *image, uint32_t rva)
+static bool touches_reloc(IN const pe_image *image, IN uint32_t rva)
 {
     uint32_t first;
     uint32_t low;
@@ -400,7 +465,7 @@ static bool touches_reloc(const pe_image *image, uint32_t rva)
     return low < image->reloc_count && image->relocs[low] < rva + IMAGE_PATTERN_SIZE;
 }
 
-static bool varied(const uint8_t *bytes)
+static bool varied(IN const uint8_t *bytes)
 {
     bool     seen[256];
     uint32_t distinct;
@@ -416,7 +481,7 @@ static bool varied(const uint8_t *bytes)
     return distinct >= PATTERN_MIN_DISTINCT;
 }
 
-static bool unique_in_image(const pe_image *image, const uint8_t *bytes)
+static bool unique_in_image(IN const pe_image *image, IN const uint8_t *bytes)
 {
     size_t position;
     int    count;
@@ -433,7 +498,8 @@ static bool unique_in_image(const pe_image *image, const uint8_t *bytes)
     return count == 1;
 }
 
-static bool try_span(const pe_image *image, uint32_t rva, uint64_t span, image_pattern *pattern)
+static bool try_span(IN const pe_image *image, IN uint32_t rva, IN uint64_t span,
+                     OUT image_pattern *pattern)
 {
     const pe_section *section;
     const uint8_t    *bytes;
@@ -457,8 +523,8 @@ static bool try_span(const pe_image *image, uint32_t rva, uint64_t span, image_p
     return false;
 }
 
-static void add_candidate(const pe_image *image, uint64_t rva, uint64_t span,
-                          image_pattern *patterns, int *found)
+static void add_candidate(IN const pe_image *image, IN uint64_t rva, IN uint64_t span,
+                          IN OUT image_pattern *patterns, IN OUT int *found)
 {
     image_pattern candidate;
     uint32_t      distance;
@@ -476,8 +542,9 @@ static void add_candidate(const pe_image *image, uint64_t rva, uint64_t span,
     patterns[(*found)++] = candidate;
 }
 
-dbg_status image_find_patterns(dbg_ctx *dbg, const char *path, const uint8_t *data, size_t size,
-                               const sym_module *module, image_pattern *patterns)
+dbg_status image_find_patterns(IN dbg_ctx *dbg, IN const char *path, IN const uint8_t *data,
+                               IN size_t size, IN const sym_module *module,
+                               IN OUT image_pattern *patterns)
 {
     const pe_section *section;
     pe_image          image;
@@ -524,12 +591,12 @@ dbg_status image_find_patterns(dbg_ctx *dbg, const char *path, const uint8_t *da
     return DBG_OK;
 }
 
-static uint64_t read_u64(const uint8_t *bytes)
+static uint64_t read_u64(IN const uint8_t *bytes)
 {
     return (uint64_t)read_u32(bytes) | (uint64_t)read_u32(bytes + 4) << 32;
 }
 
-static uint64_t fnv_hash(uint64_t hash, const uint8_t *bytes, size_t len)
+static uint64_t fnv_hash(IN uint64_t hash, IN const uint8_t *bytes, IN size_t len)
 {
     size_t index;
 
@@ -540,7 +607,7 @@ static uint64_t fnv_hash(uint64_t hash, const uint8_t *bytes, size_t len)
     return hash;
 }
 
-static bool parse_pe_header(const uint8_t *data, size_t size, image_header *header)
+static bool parse_pe_header(IN const uint8_t *data, IN size_t size, IN OUT image_header *header)
 {
     const uint8_t *optional;
     size_t         pe_offset;
@@ -593,7 +660,7 @@ static bool parse_pe_header(const uint8_t *data, size_t size, image_header *head
     return header->size != 0;
 }
 
-static bool parse_te_header(const uint8_t *data, size_t size, image_header *header)
+static bool parse_te_header(IN const uint8_t *data, IN size_t size, IN OUT image_header *header)
 {
     const uint8_t *section;
     uint32_t       section_count;
@@ -624,7 +691,7 @@ static bool parse_te_header(const uint8_t *data, size_t size, image_header *head
     return header->size > header->base_delta;
 }
 
-static bool parse_elf_header(const uint8_t *data, size_t size, image_header *header)
+static bool parse_elf_header(IN const uint8_t *data, IN size_t size, IN OUT image_header *header)
 {
     const uint8_t *program;
     uint64_t       program_offset;
@@ -690,6 +757,7 @@ static bool parse_elf_header(const uint8_t *data, size_t size, image_header *hea
     for (index = 0; index < header->note_count; index++)
         header->note_vaddr[index] -= first_vaddr;
     header->format = DBG_IMAGE_ELF;
+    header->link_base = first_vaddr;
     header->size = end - first_vaddr;
     header->fingerprint = fnv_hash(FNV_OFFSET, data, header_size);
     header->fingerprint = fnv_hash(header->fingerprint, data + program_offset,
@@ -697,7 +765,7 @@ static bool parse_elf_header(const uint8_t *data, size_t size, image_header *hea
     return true;
 }
 
-bool image_parse_header(const uint8_t *data, size_t size, image_header *header)
+bool image_parse_header(IN const uint8_t *data, IN size_t size, OUT image_header *header)
 {
     memset(header, 0, sizeof *header);
     if (parse_pe_header(data, size, header))
@@ -712,13 +780,13 @@ bool image_parse_header(const uint8_t *data, size_t size, image_header *header)
     return false;
 }
 
-static size_t align4(size_t value)
+static size_t align4(IN size_t value)
 {
     return (value + 3) & ~(size_t)3;
 }
 
-bool image_build_id(const uint8_t *notes, size_t size, uint8_t *id, uint32_t cap,
-                    uint32_t *id_len)
+bool image_build_id(IN const uint8_t *notes, IN size_t size, OUT uint8_t *id, IN uint32_t cap,
+                    OUT uint32_t *id_len)
 {
     size_t   position;
     size_t   name_at;
@@ -748,8 +816,8 @@ bool image_build_id(const uint8_t *notes, size_t size, uint8_t *id, uint32_t cap
     return false;
 }
 
-bool image_debug_record(const uint8_t *entries, size_t size, uint32_t *record_rva,
-                        uint32_t *record_size)
+bool image_debug_record(IN const uint8_t *entries, IN size_t size, OUT uint32_t *record_rva,
+                        OUT uint32_t *record_size)
 {
     size_t position;
 
@@ -763,7 +831,7 @@ bool image_debug_record(const uint8_t *entries, size_t size, uint32_t *record_rv
     return false;
 }
 
-bool image_codeview_path(const uint8_t *record, size_t size, char *path, size_t cap)
+bool image_codeview_path(IN const uint8_t *record, IN size_t size, OUT char *path, IN size_t cap)
 {
     const uint8_t *text;
     const uint8_t *text_end;

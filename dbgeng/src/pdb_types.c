@@ -129,9 +129,9 @@ static const numeric_size numeric_sizes[] = {
 
 static const uint8_t simple_pointer_sizes[8] = { 0, 2, 4, 4, 4, 4, 8, 16 };
 
-static uint32_t convert(pdb_reader *reader, uint32_t index, int depth);
+static uint32_t convert(IN OUT pdb_reader *reader, IN uint32_t index, IN int depth);
 
-uint32_t pdb_numeric(const uint8_t *data, uint32_t len, int64_t *value)
+uint32_t pdb_numeric(IN const uint8_t *data, IN uint32_t len, OUT int64_t *value)
 {
     uint16_t leaf;
     uint32_t index;
@@ -183,7 +183,7 @@ uint32_t pdb_numeric(const uint8_t *data, uint32_t len, int64_t *value)
     return 0;
 }
 
-bool pdb_name(const uint8_t *data, uint32_t len, const char **text, size_t *text_len)
+bool pdb_name(IN const uint8_t *data, IN uint32_t len, OUT const char **text, OUT size_t *text_len)
 {
     const uint8_t *end;
 
@@ -195,8 +195,8 @@ bool pdb_name(const uint8_t *data, uint32_t len, const char **text, size_t *text
     return true;
 }
 
-static bool record_of(const pdb_types *types, uint32_t index, uint16_t *kind,
-                      const uint8_t **data, uint32_t *len)
+static bool record_of(IN const pdb_types *types, IN uint32_t index, OUT uint16_t *kind,
+                      OUT const uint8_t **data, OUT uint32_t *len)
 {
     const uint8_t *record;
     uint32_t       offset;
@@ -213,7 +213,7 @@ static bool record_of(const pdb_types *types, uint32_t index, uint16_t *kind,
     return true;
 }
 
-static uint32_t type_string(pdb_reader *reader, const char *name, size_t len)
+static uint32_t type_string(IN OUT pdb_reader *reader, IN const char *name, IN size_t len)
 {
     static const char *const anonymous[] = { "<unnamed-", "<anonymous-", "__unnamed" };
     size_t                   index;
@@ -227,28 +227,29 @@ static uint32_t type_string(pdb_reader *reader, const char *name, size_t len)
     return symbuild_string(&reader->builder, name, len);
 }
 
-static bool read_aggregate(uint16_t kind, const uint8_t *data, uint32_t len, aggregate *out)
+static bool read_aggregate(IN uint16_t kind, IN const uint8_t *data, IN uint32_t len,
+                           OUT aggregate *agg)
 {
     uint32_t used;
     uint32_t fixed;
 
-    memset(out, 0, sizeof *out);
+    memset(agg, 0, sizeof *agg);
     if (len < 4)
         return false;
-    out->property = read_u16(data + 2);
+    agg->property = read_u16(data + 2);
     switch (kind) {
         case LF_CLASS:
         case LF_STRUCTURE:
         case LF_INTERFACE:
-            out->kind = SYM_TYPE_STRUCT;
+            agg->kind = SYM_TYPE_STRUCT;
             fixed = 16;
             break;
         case LF_UNION:
-            out->kind = SYM_TYPE_UNION;
+            agg->kind = SYM_TYPE_UNION;
             fixed = 8;
             break;
         case LF_ENUM:
-            out->kind = SYM_TYPE_ENUM;
+            agg->kind = SYM_TYPE_ENUM;
             fixed = 12;
             break;
         default:
@@ -257,27 +258,27 @@ static bool read_aggregate(uint16_t kind, const uint8_t *data, uint32_t len, agg
     if (len < fixed)
         return false;
     if (kind == LF_ENUM) {
-        out->underlying = read_u32(data + 4);
-        out->field = read_u32(data + 8);
+        agg->underlying = read_u32(data + 4);
+        agg->field = read_u32(data + 8);
         used = fixed;
     } else {
-        out->field = read_u32(data + 4);
-        used = pdb_numeric(data + fixed, len - fixed, &out->size);
+        agg->field = read_u32(data + 4);
+        used = pdb_numeric(data + fixed, len - fixed, &agg->size);
         if (!used)
             return false;
         used += fixed;
     }
-    if (!pdb_name(data + used, len - used, &out->name, &out->name_len))
+    if (!pdb_name(data + used, len - used, &agg->name, &agg->name_len))
         return false;
-    out->key = out->name;
-    out->key_len = out->name_len;
-    used += (uint32_t)out->name_len + 1;
-    if (out->property & PROP_UNIQUE_NAME)
-        pdb_name(data + used, len - used, &out->key, &out->key_len);
+    agg->key = agg->name;
+    agg->key_len = agg->name_len;
+    used += (uint32_t)agg->name_len + 1;
+    if (agg->property & PROP_UNIQUE_NAME)
+        pdb_name(data + used, len - used, &agg->key, &agg->key_len);
     return true;
 }
 
-static uint32_t hash_key(const char *key, size_t len)
+static uint32_t hash_key(IN const char *key, IN size_t len)
 {
     uint32_t hash;
     size_t   index;
@@ -288,7 +289,7 @@ static uint32_t hash_key(const char *key, size_t len)
     return hash;
 }
 
-static void build_names(pdb_reader *reader)
+static void build_names(IN OUT pdb_reader *reader)
 {
     pdb_types      *types;
     pdb_name_slot  *slot;
@@ -328,7 +329,7 @@ static void build_names(pdb_reader *reader)
     }
 }
 
-static uint32_t find_definition(pdb_reader *reader, const aggregate *agg)
+static uint32_t find_definition(IN OUT pdb_reader *reader, IN const aggregate *agg)
 {
     pdb_types           *types;
     const pdb_name_slot *slot;
@@ -350,7 +351,7 @@ static uint32_t find_definition(pdb_reader *reader, const aggregate *agg)
     }
 }
 
-static uint32_t simple(pdb_reader *reader, uint32_t index)
+static uint32_t simple(IN OUT pdb_reader *reader, IN uint32_t index)
 {
     build_type type;
     uint32_t   entry;
@@ -384,12 +385,12 @@ static uint32_t simple(pdb_reader *reader, uint32_t index)
     return reader->types.simple[index];
 }
 
-static const build_type *built(const pdb_reader *reader, uint32_t index)
+static const build_type *built(IN const pdb_reader *reader, IN uint32_t index)
 {
     return &reader->builder.types[index];
 }
 
-static void queue_pending(pdb_reader *reader, uint32_t index)
+static void queue_pending(IN OUT pdb_reader *reader, IN uint32_t index)
 {
     pdb_types *types;
     uint32_t  *grown;
@@ -409,14 +410,14 @@ static void queue_pending(pdb_reader *reader, uint32_t index)
     types->pending[types->pending_count++] = index;
 }
 
-static bool next_field(const uint8_t *data, uint32_t len, uint32_t *offset)
+static bool next_field(IN const uint8_t *data, IN uint32_t len, IN OUT uint32_t *offset)
 {
     while (*offset < len && data[*offset] >= LF_PAD0)
         *offset += (data[*offset] & 0x0f) ? (data[*offset] & 0x0fu) : 1u;
     return *offset + 2 <= len;
 }
 
-static uint32_t skip_name(const uint8_t *data, uint32_t len, uint32_t offset)
+static uint32_t skip_name(IN const uint8_t *data, IN uint32_t len, IN uint32_t offset)
 {
     const char *text;
     size_t      text_len;
@@ -426,7 +427,8 @@ static uint32_t skip_name(const uint8_t *data, uint32_t len, uint32_t offset)
     return offset + (uint32_t)text_len + 1;
 }
 
-static uint32_t skip_numeric(const uint8_t *data, uint32_t len, uint32_t offset, int64_t *value)
+static uint32_t skip_numeric(IN const uint8_t *data, IN uint32_t len, IN uint32_t offset,
+                             OUT int64_t *value)
 {
     uint32_t used;
 
@@ -436,7 +438,7 @@ static uint32_t skip_numeric(const uint8_t *data, uint32_t len, uint32_t offset,
     return used ? offset + used : 0;
 }
 
-static uint32_t field_end(const uint8_t *data, uint32_t len, uint32_t offset)
+static uint32_t field_end(IN const uint8_t *data, IN uint32_t len, IN uint32_t offset)
 {
     int64_t  ignored;
     uint32_t at;
@@ -479,7 +481,7 @@ static uint32_t field_end(const uint8_t *data, uint32_t len, uint32_t offset)
     return 0;
 }
 
-static void add_member(pdb_reader *reader, const uint8_t *field, uint32_t len)
+static void add_member(IN OUT pdb_reader *reader, IN const uint8_t *field, IN uint32_t len)
 {
     build_member   member;
     const uint8_t *data;
@@ -508,7 +510,7 @@ static void add_member(pdb_reader *reader, const uint8_t *field, uint32_t len)
     symbuild_member(&reader->builder, &member);
 }
 
-static void add_enumerator(pdb_reader *reader, const uint8_t *field, uint32_t len)
+static void add_enumerator(IN OUT pdb_reader *reader, IN const uint8_t *field, IN uint32_t len)
 {
     build_enum  value;
     const char *name;
@@ -522,7 +524,7 @@ static void add_enumerator(pdb_reader *reader, const uint8_t *field, uint32_t le
     symbuild_enum(&reader->builder, &value);
 }
 
-static void walk_fields(pdb_reader *reader, uint32_t field_list, bool enumerators)
+static void walk_fields(IN OUT pdb_reader *reader, IN uint32_t field_list, IN bool enumerators)
 {
     const uint8_t *data;
     uint32_t       len;
@@ -555,7 +557,8 @@ static void walk_fields(pdb_reader *reader, uint32_t field_list, bool enumerator
     }
 }
 
-static uint32_t reserve(pdb_reader *reader, uint32_t index, const aggregate *agg, int depth)
+static uint32_t reserve(IN OUT pdb_reader *reader, IN uint32_t index, IN const aggregate *agg,
+                        IN int depth)
 {
     build_type type;
     uint32_t   definition;
@@ -589,7 +592,8 @@ static uint32_t reserve(pdb_reader *reader, uint32_t index, const aggregate *agg
     return result;
 }
 
-static uint32_t modified(pdb_reader *reader, const uint8_t *data, uint32_t len, int depth)
+static uint32_t modified(IN OUT pdb_reader *reader, IN const uint8_t *data, IN uint32_t len,
+                         IN int depth)
 {
     build_type type;
     uint32_t   target;
@@ -612,7 +616,8 @@ static uint32_t modified(pdb_reader *reader, const uint8_t *data, uint32_t len, 
     return symbuild_type(&reader->builder, &type);
 }
 
-static uint32_t pointer(pdb_reader *reader, const uint8_t *data, uint32_t len, int depth)
+static uint32_t pointer(IN OUT pdb_reader *reader, IN const uint8_t *data, IN uint32_t len,
+                        IN int depth)
 {
     build_type type;
     uint32_t   attributes;
@@ -633,7 +638,8 @@ static uint32_t pointer(pdb_reader *reader, const uint8_t *data, uint32_t len, i
     return symbuild_type(&reader->builder, &type);
 }
 
-static uint32_t array(pdb_reader *reader, const uint8_t *data, uint32_t len, int depth)
+static uint32_t array(IN OUT pdb_reader *reader, IN const uint8_t *data, IN uint32_t len,
+                      IN int depth)
 {
     build_type type;
     int64_t    bytes;
@@ -650,7 +656,8 @@ static uint32_t array(pdb_reader *reader, const uint8_t *data, uint32_t len, int
     return symbuild_type(&reader->builder, &type);
 }
 
-static uint32_t function(pdb_reader *reader, const uint8_t *data, uint32_t len, int depth)
+static uint32_t function(IN OUT pdb_reader *reader, IN const uint8_t *data, IN uint32_t len,
+                         IN int depth)
 {
     build_type type;
 
@@ -662,7 +669,7 @@ static uint32_t function(pdb_reader *reader, const uint8_t *data, uint32_t len, 
     return symbuild_type(&reader->builder, &type);
 }
 
-static uint32_t convert(pdb_reader *reader, uint32_t index, int depth)
+static uint32_t convert(IN OUT pdb_reader *reader, IN uint32_t index, IN int depth)
 {
     pdb_types     *types;
     const uint8_t *data;
@@ -708,14 +715,14 @@ static uint32_t convert(pdb_reader *reader, uint32_t index, int depth)
     return result;
 }
 
-uint32_t pdb_type(pdb_reader *reader, uint32_t index)
+uint32_t pdb_type(IN OUT pdb_reader *reader, IN uint32_t index)
 {
     if (!reader->types.map && index >= TYPE_FIRST)
         return 0;
     return convert(reader, index, 0);
 }
 
-static void complete(pdb_reader *reader, uint32_t index)
+static void complete(IN OUT pdb_reader *reader, IN uint32_t index)
 {
     build_type     *type;
     const uint8_t  *data;
@@ -738,7 +745,7 @@ static void complete(pdb_reader *reader, uint32_t index)
     type->member_count = reader->builder.member_count - first;
 }
 
-void pdb_types_finish(pdb_reader *reader)
+void pdb_types_finish(IN OUT pdb_reader *reader)
 {
     pdb_types *types;
     uint32_t   done;
@@ -749,7 +756,7 @@ void pdb_types_finish(pdb_reader *reader)
     types->pending_count = 0;
 }
 
-dbg_status pdb_types_open(pdb_reader *reader)
+dbg_status pdb_types_open(IN OUT pdb_reader *reader)
 {
     pdb_types *types;
     uint32_t   header_size;
@@ -796,7 +803,7 @@ dbg_status pdb_types_open(pdb_reader *reader)
     return DBG_OK;
 }
 
-void pdb_types_close(pdb_reader *reader)
+void pdb_types_close(IN OUT pdb_reader *reader)
 {
     pdb_types *types;
 
