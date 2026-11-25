@@ -344,10 +344,14 @@ static dbg_status parse_primary(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT 
     }
 
     word = args->cursor;
-    while (is_word_char(*args->cursor))
-        args->cursor++;
-    if (!force_reg && args->cursor > word && *args->cursor == '!' && args->cursor[1] != '=') {
-        args->cursor++;
+    next = word;
+    while (is_word_char(*next) || *next == '-' || *next == '.')
+        next++;
+    if (!force_reg && next > word && *next == '!' && next[1] != '=') {
+        args->cursor = next + 1;
+        while (is_word_char(*args->cursor))
+            args->cursor++;
+    } else {
         while (is_word_char(*args->cursor))
             args->cursor++;
     }
@@ -384,11 +388,12 @@ static dbg_status parse_primary(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT 
 
     reg = reg_find(word, len);
     if (reg) {
-        regs = dbg_regs(dbg);
+        regs = space_regs(dbg);
         if (!regs)
             return cmd_fail(args, word, "registers are not available while the target runs");
-        if (!(regs->valid & EM_RB_BIT(reg->block)))
-            return cmd_fail(args, word, "register '%s' is not available", reg->name);
+        if (!(regs->valid & EM_RB_BIT(reg->block)) || guest_reg_missing(dbg, reg->offset))
+            return cmd_fail(args, word, "register '%s' is not available%s", reg->name,
+                            dbg->space == DBG_SPACE_GUEST ? " for the guest" : "");
         *number = reg_get(regs, reg);
         return DBG_OK;
     }
@@ -464,4 +469,21 @@ static dbg_status parse_binary(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN in
 dbg_status expr_eval(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint64_t *number)
 {
     return parse_binary(dbg, args, 1, number);
+}
+
+dbg_status dbg_eval_addr(IN OUT dbg_ctx *dbg, IN const char *expr, OUT uint64_t *addr,
+                         OPT_OUT char *error, IN size_t error_size)
+{
+    cmd_args   args;
+    dbg_status status;
+
+    memset(&args, 0, sizeof args);
+    args.line = expr;
+    args.cursor = expr;
+    status = expr_eval(dbg, &args, addr);
+    if (status == DBG_OK && !cmd_at_end(&args))
+        status = cmd_fail(&args, NULL, "unexpected '%s'", args.cursor);
+    if (status != DBG_OK && error && error_size)
+        snprintf(error, error_size, "%s", args.err[0] ? args.err : "cannot evaluate");
+    return status;
 }

@@ -1,5 +1,6 @@
 /* Source pane: the source line of the selected address (the pc after a stop), from symbols
- * loaded with lds. Click selects a line, double-click / F2 toggles a breakpoint on it. */
+ * loaded with load. Click selects a line, double-click / F2 toggles a breakpoint on it,
+ * Ctrl+F searches the file. */
 #include "app.h"
 
 #include <ctype.h>
@@ -11,13 +12,15 @@
 #define TAB_WIDTH    4
 #define MAX_BP_LINES 256
 
-void source_free(app_state *app)
+void source_free(cpu_view *view)
 {
-    free(app->src_text);
-    free(app->src_lines);
-    app->src_text = NULL;
-    app->src_lines = NULL;
-    app->src_line_count = 0;
+    free(view->src_text);
+    free(view->src_lines);
+    free(view->src_in_comment);
+    view->src_text = NULL;
+    view->src_lines = NULL;
+    view->src_in_comment = NULL;
+    view->src_line_count = 0;
 }
 
 static char *read_whole_file(const char *path, size_t *size)
@@ -46,7 +49,7 @@ static char *read_whole_file(const char *path, size_t *size)
 }
 
 /* Reads the whole file, expands tabs and splits it into NUL-terminated lines. */
-static bool source_load(app_state *app, const char *path)
+static bool source_load(cpu_view *view, const char *path)
 {
     char    *raw;
     size_t   size;
@@ -55,7 +58,9 @@ static bool source_load(app_state *app, const char *path)
     size_t   tabs;
     size_t   newlines;
     uint32_t count;
+    uint32_t line;
     int      column;
+    bool     in_comment;
 
     size = 0;
     out = 0;
@@ -70,100 +75,118 @@ static bool source_load(app_state *app, const char *path)
         tabs += raw[index] == '\t';
         newlines += raw[index] == '\n';
     }
-    app->src_text = malloc(size + tabs * TAB_WIDTH + 1);
-    app->src_lines = malloc((newlines + 1) * sizeof *app->src_lines);
-    if (!app->src_text || !app->src_lines) {
+    view->src_text = malloc(size + tabs * TAB_WIDTH + 1);
+    view->src_lines = malloc((newlines + 1) * sizeof *view->src_lines);
+    view->src_in_comment = malloc((newlines + 1) * sizeof *view->src_in_comment);
+    if (!view->src_text || !view->src_lines || !view->src_in_comment) {
         free(raw);
-        source_free(app);
+        source_free(view);
         return false;
     }
 
-    app->src_lines[0] = 0;
+    view->src_lines[0] = 0;
     for (index = 0; index < size; index++) {
         if (raw[index] == '\r')
             continue;
         if (raw[index] == '\n') {
-            app->src_text[out++] = '\0';
-            app->src_lines[count++] = (uint32_t)out;
+            view->src_text[out++] = '\0';
+            view->src_lines[count++] = (uint32_t)out;
             column = 0;
         } else if (raw[index] == '\t') {
             do {
-                app->src_text[out++] = ' ';
+                view->src_text[out++] = ' ';
                 column++;
             } while (column % TAB_WIDTH);
         } else {
-            app->src_text[out++] = raw[index];
+            view->src_text[out++] = raw[index];
             column++;
         }
     }
-    app->src_text[out] = '\0';
-    if (count > 1 && app->src_lines[count - 1] == out)   /* the file ends with a newline */
+    view->src_text[out] = '\0';
+    if (count > 1 && view->src_lines[count - 1] == out)   /* the file ends with a newline */
         count--;
-    app->src_line_count = count;
+    view->src_line_count = count;
+    in_comment = false;
+    for (line = 0; line < count; line++) {
+        view->src_in_comment[line] = in_comment;
+        in_comment = syntax_c_scan(view->src_text + view->src_lines[line], in_comment);
+    }
     free(raw);
     return true;
 }
 
-/* A caller frame's line is the call's: look up the byte before the return address. */
-static uint64_t source_lookup(const app_state *app, uint64_t addr)
+/* A caller frame's line is the call's, and an inlined call's line is where it was inlined:
+ * dbgeng works both out from the frame. */
+static bool selection_source(app_state *app, cpu_view *view, dbg_source *location)
 {
-    return app->view_frame && addr == app->frame_pc ? addr - 1 : addr;
+    if (view->view_frame && view->selected == view->frame_pc)
+        return dbg_frame_source(app->dbg, &view->frame, location);
+    if (view->have_last && view->selected == view->pc)
+        return dbg_pc_source(app->dbg, view->cpu, view->pc, location);
+    return dbg_source_at(app->dbg, view->selected, location);
 }
 
 /* Shows the file and line of the selected address. Returns the line to scroll to, or 0. */
-static uint32_t follow_selection(app_state *app)
+static uint32_t follow_selection(app_state *app, cpu_view *view)
 {
     dbg_source location;
 
-    app->src_module_count = dbg_module_count(app->dbg);
-    app->src_refresh = false;
-    if (!dbg_source_at(app->dbg, source_lookup(app, app->selected), &location))
+    view->src_module_count = dbg_module_count(app->dbg);
+    view->src_refresh = false;
+    if (!selection_source(app, view, &location))
         return 0;
-    if (strcmp(location.file, app->src_file) != 0) {
-        source_free(app);
-        snprintf(app->src_file, sizeof app->src_file, "%s", location.file);
-        app->src_found = location.file_found && source_load(app, location.file);
+    if (strcmp(location.file, view->src_file) != 0) {
+        source_free(view);
+        snprintf(view->src_file, sizeof view->src_file, "%s", location.file);
+        view->src_found = location.file_found && source_load(view, location.file);
     }
-    app->src_sel_line = location.line;
-    app->src_sel_anchor = location.line;
+    view->src_sel_line = location.line;
+    view->src_sel_anchor = location.line;
     return location.line;
 }
 
-static void toggle_line(app_state *app, uint32_t line)
+/* The address whose module the shown file belongs to, so a module loaded twice resolves
+ * lines in the copy being looked at. */
+static uint64_t source_context(const cpu_view *view)
+{
+    return view->selected ? view->selected : view->pc;
+}
+
+static void toggle_line(app_state *app, cpu_view *view, uint32_t line)
 {
     uint64_t addr;
 
-    if (dbg_line_addr(app->dbg, app->src_file, line, &addr) == DBG_OK)
+    if (dbg_line_addr(app->dbg, view->src_file, line, source_context(view), &addr) == DBG_OK)
         app_toggle_bp(app, addr);
     else
         app_log(app, DBG_OUT_ERROR, "no code at or after this line\n");
 }
 
 /* Click selects a line (and its address); Shift+click extends the range for copying. */
-static void select_line(app_state *app, uint32_t line, bool extend)
+static void select_line(app_state *app, cpu_view *view, uint32_t line, bool extend)
 {
     uint64_t addr;
 
-    app->src_sel_line = line;
-    if (!extend || !app->src_sel_anchor)
-        app->src_sel_anchor = line;
-    if (dbg_line_addr(app->dbg, app->src_file, line, &addr) == DBG_OK)
-        app_select(app, addr, PANE_SOURCE);
+    view->src_sel_line = line;
+    if (!extend || !view->src_sel_anchor)
+        view->src_sel_anchor = line;
+    if (dbg_line_addr(app->dbg, view->src_file, line, source_context(view), &addr) == DBG_OK)
+        view_select(view, addr, PANE_SOURCE);
 }
 
-static bool line_selected(const app_state *app, uint32_t line)
+static bool line_selected(const cpu_view *view, uint32_t line)
 {
     uint32_t first;
     uint32_t last;
 
-    if (!app->src_sel_line || !app->src_sel_anchor)
+    if (!view->src_sel_line || !view->src_sel_anchor)
         return false;
-    first = app->src_sel_anchor < app->src_sel_line ? app->src_sel_anchor : app->src_sel_line;
-    last = app->src_sel_anchor < app->src_sel_line ? app->src_sel_line : app->src_sel_anchor;
+    first = view->src_sel_anchor < view->src_sel_line ? view->src_sel_anchor : view->src_sel_line;
+    last = view->src_sel_anchor < view->src_sel_line ? view->src_sel_line : view->src_sel_anchor;
     return line >= first && line <= last;
 }
 
-static void copy_lines(app_state *app)
+static void copy_lines(cpu_view *view)
 {
     char    *text;
     size_t   len;
@@ -173,21 +196,21 @@ static void copy_lines(app_state *app)
     uint32_t line;
 
     len = 0;
-    if (!app->src_sel_line || !app->src_sel_anchor)
+    if (!view->src_sel_line || !view->src_sel_anchor)
         return;
-    first = app->src_sel_anchor < app->src_sel_line ? app->src_sel_anchor : app->src_sel_line;
-    last = app->src_sel_anchor < app->src_sel_line ? app->src_sel_line : app->src_sel_anchor;
-    if (last > app->src_line_count)
-        last = app->src_line_count;
+    first = view->src_sel_anchor < view->src_sel_line ? view->src_sel_anchor : view->src_sel_line;
+    last = view->src_sel_anchor < view->src_sel_line ? view->src_sel_line : view->src_sel_anchor;
+    if (last > view->src_line_count)
+        last = view->src_line_count;
     for (line = first; line <= last; line++)
-        len += strlen(app->src_text + app->src_lines[line - 1]) + 1;
+        len += strlen(view->src_text + view->src_lines[line - 1]) + 1;
     text = malloc(len + 1);
     if (!text)
         return;
     len = 0;
     for (line = first; line <= last; line++) {
-        line_len = strlen(app->src_text + app->src_lines[line - 1]);
-        memcpy(text + len, app->src_text + app->src_lines[line - 1], line_len);
+        line_len = strlen(view->src_text + view->src_lines[line - 1]);
+        memcpy(text + len, view->src_text + view->src_lines[line - 1], line_len);
         len += line_len;
         text[len++] = '\n';
     }
@@ -239,45 +262,46 @@ static void insert_in_command(app_state *app, const char *word)
              len && app->cmd_input[len - 1] != ' ' ? " " : "", word);
 }
 
-/* Right-click menu: the word under the mouse, then the selected lines. Returns a line to
- * toggle a breakpoint on, or 0. */
-static uint32_t source_menu(app_state *app)
+/* Right-click menu: the word under the mouse, then the selected lines and the breakpoint of
+ * the clicked line. */
+static void source_menu(app_state *app, cpu_view *view)
 {
     char     label[192];
     char     command[160];
     uint64_t addr;
-    uint32_t toggle;
     bool     known;
 
-    toggle = 0;
     if (!igBeginPopup("source_menu", 0))
-        return 0;
-    if (app->src_word[0]) {
-        snprintf(label, sizeof label, "Copy \"%s\"", app->src_word);
+        return;
+    if (view->src_word[0]) {
+        snprintf(label, sizeof label, "Copy \"%s\"", view->src_word);
         if (igMenuItem_Bool(label, NULL, false, true))
-            igSetClipboardText(app->src_word);
-        snprintf(label, sizeof label, "Insert \"%s\" in the command line", app->src_word);
+            igSetClipboardText(view->src_word);
+        snprintf(label, sizeof label, "Insert \"%s\" in the command line", view->src_word);
         if (igMenuItem_Bool(label, NULL, false, true))
-            insert_in_command(app, app->src_word);
-        known = dbg_sym_addr(app->dbg, app->src_word, strlen(app->src_word), &addr);
-        snprintf(label, sizeof label, "Breakpoint on %s", app->src_word);
+            insert_in_command(app, view->src_word);
+        known = dbg_sym_addr(app->dbg, view->src_word, strlen(view->src_word), &addr);
+        snprintf(label, sizeof label, "Breakpoint on %s", view->src_word);
         if (igMenuItem_Bool(label, NULL, false, known)) {
-            snprintf(command, sizeof command, "bp %s", app->src_word);
-            app_exec(app, command);
+            snprintf(command, sizeof command, "bp %s", view->src_word);
+            app_exec(app, view, command);
         }
         igSeparator();
     }
-    if (igMenuItem_Bool(app->src_sel_anchor != app->src_sel_line ? "Copy lines" : "Copy line",
+    if (igMenuItem_Bool(view->src_sel_anchor != view->src_sel_line ? "Copy lines" : "Copy line",
                         "Ctrl+C", false, true))
-        copy_lines(app);
-    if (igMenuItem_Bool("Toggle breakpoint on line", "F2", false, true))
-        toggle = app->src_menu_line;
+        copy_lines(view);
+    igSeparator();
+    if (dbg_line_addr(app->dbg, view->src_file, view->src_menu_line, source_context(view),
+                      &addr) == DBG_OK)
+        app_bp_menu_items(app, view, addr);
+    else
+        igMenuItem_Bool("No code at or after this line", NULL, false, false);
     igEndPopup();
-    return toggle;
 }
 
-/* Lines of the shown file that have exec breakpoints. */
-static int collect_bp_lines(app_state *app, uint32_t *lines, bool *enabled)
+/* Lines of the shown file that have exec breakpoints, with a copy of each breakpoint. */
+static int collect_bp_lines(app_state *app, cpu_view *view, uint32_t *lines, dbg_bp *bps)
 {
     const dbg_bp *bp;
     dbg_source    location;
@@ -288,32 +312,153 @@ static int collect_bp_lines(app_state *app, uint32_t *lines, bool *enabled)
     for (index = 0; index < dbg_bp_count(app->dbg) && count < MAX_BP_LINES; index++) {
         bp = dbg_bp_get(app->dbg, index);
         if (bp->type != EM_BP_EXEC || !dbg_source_at(app->dbg, bp->addr, &location) ||
-            strcmp(location.file, app->src_file))
+            strcmp(location.file, view->src_file))
             continue;
         lines[count] = location.line;
-        enabled[count] = bp->enabled;
+        bps[count] = *bp;
         count++;
     }
     return count;
 }
 
-static uint32_t line_in_file(app_state *app, uint64_t addr)
+/* Several breakpoints on one line: show the one that matters most to this processor. */
+static int bp_rank(const dbg_bp *bp, uint16_t cpu)
+{
+    return app_bp_stops(bp, cpu) ? 2 : bp->enabled ? 1 : 0;
+}
+
+static uint32_t pc_line_in_file(app_state *app, cpu_view *view)
 {
     dbg_source location;
 
-    if (dbg_get_state(app->dbg) != DBG_STATE_STOPPED ||
-        !dbg_source_at(app->dbg, addr, &location) || strcmp(location.file, app->src_file))
+    if (!app_cpu_stopped(app, view->cpu) ||
+        !dbg_pc_source(app->dbg, view->cpu, view->pc, &location) ||
+        strcmp(location.file, view->src_file))
         return 0;
     return location.line;
 }
 
+static uint32_t frame_line_in_file(app_state *app, cpu_view *view)
+{
+    dbg_source location;
+
+    if (!app_cpu_stopped(app, view->cpu) ||
+        !dbg_frame_source(app->dbg, &view->frame, &location) ||
+        strcmp(location.file, view->src_file))
+        return 0;
+    return location.line;
+}
+
+static bool line_has(const char *line, const char *text)
+{
+    size_t len;
+    size_t index;
+
+    len = strlen(text);
+    for (; *line; line++) {
+        for (index = 0; index < len && line[index]; index++)
+            if (tolower((unsigned char)line[index]) != tolower((unsigned char)text[index]))
+                break;
+        if (index == len)
+            return true;
+    }
+    return false;
+}
+
+/* The next line after from (step 1) or before it (step -1) containing text, any case,
+ * wrapping around the file. 0 = none. */
+static uint32_t find_line(const cpu_view *view, const char *text, uint32_t from, int step)
+{
+    uint32_t count;
+    uint32_t line;
+    uint32_t tried;
+
+    count = view->src_line_count;
+    if (!text[0] || !count)
+        return 0;
+    line = from;
+    if (line < 1 || line > count)
+        line = step > 0 ? count : 1;
+    for (tried = 0; tried < count; tried++) {
+        line = step > 0 ? line % count + 1 : line > 1 ? line - 1 : count;
+        if (line_has(view->src_text + view->src_lines[line - 1], text))
+            return line;
+    }
+    return 0;
+}
+
+/* Ctrl+F bar. Typing searches from the selected line; Enter / F3 finds the next match,
+ * Shift+Enter / Shift+F3 the previous one, Esc closes. Returns the line found, or 0. */
+static uint32_t find_bar(cpu_view *view, bool focused)
+{
+    uint32_t found;
+    uint32_t from;
+    int      step;
+    bool     shift;
+
+    step = 0;
+    found = 0;
+    shift = igGetIO_Nil()->KeyShift;
+    if (focused && igIsKeyChordPressed_Nil(ImGuiMod_Ctrl | ImGuiKey_F)) {
+        view->src_find_open = true;
+        view->src_find_focus = true;
+    }
+    if (!view->src_find_open)
+        return 0;
+    if (focused && igIsKeyPressed_Bool(ImGuiKey_Escape, false)) {
+        view->src_find_open = false;
+        return 0;
+    }
+    if (focused && igIsKeyPressed_Bool(ImGuiKey_F3, false))
+        step = shift ? -1 : 1;
+
+    igTextUnformatted("Find", NULL);
+    igSameLine(0, -1);
+    igSetNextItemWidth(igGetFontSize() * 16);
+    if (view->src_find_focus) {
+        igSetKeyboardFocusHere(0);
+        view->src_find_focus = false;
+    }
+    if (igInputText("##find", view->src_find, sizeof view->src_find,
+                    ImGuiInputTextFlags_EnterReturnsTrue, NULL, NULL)) {
+        step = shift ? -1 : 1;
+        view->src_find_focus = true;            /* Enter leaves the box: keep typing */
+    }
+    igSameLine(0, -1);
+    if (igArrowButton("##find_prev", ImGuiDir_Up))
+        step = -1;
+    igSameLine(0, -1);
+    if (igArrowButton("##find_next", ImGuiDir_Down))
+        step = 1;
+    igSameLine(0, -1);
+    if (igSmallButton("x"))
+        view->src_find_open = false;
+    if (view->src_find_missing && view->src_find[0]) {
+        igSameLine(0, -1);
+        text_col(COL_DIM, "not found");
+    }
+
+    if (strcmp(view->src_find, view->src_find_last)) {
+        /* Typing: the selected line itself may match. */
+        snprintf(view->src_find_last, sizeof view->src_find_last, "%s", view->src_find);
+        from = view->src_sel_line ? view->src_sel_line - 1 : 0;
+        found = find_line(view, view->src_find, from, 1);
+    } else if (step) {
+        found = find_line(view, view->src_find, view->src_sel_line, step);
+    } else {
+        return 0;
+    }
+    view->src_find_missing = !found;
+    return found;
+}
+
 /* Draws the file; returns the line double-clicked, or 0. */
-static uint32_t draw_lines(app_state *app, uint32_t scroll_line)
+static uint32_t draw_lines(app_state *app, cpu_view *view, uint32_t scroll_line)
 {
     ImGuiTableFlags   flags;
     ImGuiListClipper *clipper;
     uint32_t          bp_lines[MAX_BP_LINES];
-    bool              bp_enabled[MAX_BP_LINES];
+    dbg_bp            bp_list[MAX_BP_LINES];
     int               bp_count;
     int               bp_index;
     int               index;
@@ -322,21 +467,21 @@ static uint32_t draw_lines(app_state *app, uint32_t scroll_line)
     uint32_t          frame_line;
     uint32_t          line;
     uint32_t          toggle;
-    uint32_t          menu_toggle;
     float             line_height;
     float             text_x;
     ImVec2            row_min;
     char              number[16];
     bool              right_clicked;
     bool              open_menu;
+    bool              hover_pushed;
 
     toggle = 0;
     open_menu = false;
     flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
             ImGuiTableFlags_SizingFixedFit;
-    pc_line = line_in_file(app, dbg_pc(app->dbg));
-    frame_line = app->view_frame ? line_in_file(app, app->frame_pc - 1) : 0;
-    bp_count = collect_bp_lines(app, bp_lines, bp_enabled);
+    pc_line = view->have_last ? pc_line_in_file(app, view) : 0;
+    frame_line = view->view_frame ? frame_line_in_file(app, view) : 0;
+    bp_count = collect_bp_lines(app, view, bp_lines, bp_list);
     if (!igBeginTable("source", 3, flags, v2(0, 0), 0))
         return 0;
     line_height = igGetTextLineHeight();
@@ -346,15 +491,17 @@ static uint32_t draw_lines(app_state *app, uint32_t scroll_line)
     igTableSetupColumn("Text", ImGuiTableColumnFlags_WidthStretch, 0, 0);
 
     clipper = ImGuiListClipper_ImGuiListClipper();
-    ImGuiListClipper_Begin(clipper, (int)app->src_line_count, -1.0f);
-    if (scroll_line && scroll_line <= app->src_line_count)
+    ImGuiListClipper_Begin(clipper, (int)view->src_line_count, -1.0f);
+    if (scroll_line && scroll_line <= view->src_line_count)
         ImGuiListClipper_IncludeItemByIndex(clipper, (int)scroll_line - 1);
     while (ImGuiListClipper_Step(clipper)) {
         for (row = clipper->DisplayStart; row < clipper->DisplayEnd; row++) {
             line = (uint32_t)row + 1;
             bp_index = -1;
             for (index = 0; index < bp_count; index++)
-                if (bp_lines[index] == line && (bp_index < 0 || bp_enabled[index]))
+                if (bp_lines[index] == line &&
+                    (bp_index < 0 || bp_rank(&bp_list[index], view->cpu) >
+                                         bp_rank(&bp_list[bp_index], view->cpu)))
                     bp_index = index;
 
             igTableNextRow(0, 0);
@@ -362,27 +509,29 @@ static uint32_t draw_lines(app_state *app, uint32_t scroll_line)
                 igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_PC_BG, -1);
             else if (line == frame_line)
                 igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_FRAME_BG, -1);
-            else if (bp_index >= 0 && bp_enabled[bp_index])
+            else if (bp_index >= 0 && app_bp_stops(&bp_list[bp_index], view->cpu))
                 igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_BP_BG, -1);
 
             igTableSetColumnIndex(0);
             igPushID_Int(row);
-            igSelectable_Bool("##row", line_selected(app, line),
+            hover_pushed = app_row_hover_begin(app, line_selected(view, line));
+            igSelectable_Bool("##row", line_selected(view, line),
                               ImGuiSelectableFlags_SpanAllColumns, v2(0, 0));
+            app_row_hover_end(hover_pushed);
             row_min = igGetItemRectMin();
             right_clicked = igIsItemClicked(ImGuiMouseButton_Right);
             if (igIsItemClicked(ImGuiMouseButton_Left)) {
-                select_line(app, line, igGetIO_Nil()->KeyShift);
-                app->src_dragging = true;
-            } else if (app->src_dragging && line != app->src_sel_line &&
+                select_line(app, view, line, igGetIO_Nil()->KeyShift);
+                view->src_dragging = true;
+            } else if (view->src_dragging && line != view->src_sel_line &&
                        igIsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
-                app->src_sel_line = line;
+                view->src_sel_line = line;
             }
             if (igIsItemHovered(0) && igIsMouseDoubleClicked_Nil(ImGuiMouseButton_Left))
                 toggle = line;
             igPopID();
             if (bp_index >= 0)
-                app_draw_bp_dot(row_min, line_height, bp_enabled[bp_index]);
+                app_draw_bp_mark(row_min, line_height, &bp_list[bp_index], view->cpu);
             if (line == pc_line)
                 app_draw_pc_arrow(row_min, line_height);
             else if (line == frame_line)
@@ -395,13 +544,13 @@ static uint32_t draw_lines(app_state *app, uint32_t scroll_line)
             text_col(COL_DIM, number);
             igTableSetColumnIndex(2);
             text_x = igGetCursorScreenPos().x;
-            igTextUnformatted(app->src_text + app->src_lines[row], NULL);
+            syntax_c_draw(view->src_text + view->src_lines[row], view->src_in_comment[row]);
             if (right_clicked) {
-                word_at(app->src_text + app->src_lines[row], igGetMousePos().x - text_x,
-                        app->src_word, sizeof app->src_word);
-                app->src_menu_line = line;
-                if (!line_selected(app, line))
-                    select_line(app, line, false);
+                word_at(view->src_text + view->src_lines[row], igGetMousePos().x - text_x,
+                        view->src_word, sizeof view->src_word);
+                view->src_menu_line = line;
+                if (!line_selected(view, line))
+                    select_line(app, view, line, false);
                 open_menu = true;
             }
         }
@@ -409,57 +558,65 @@ static uint32_t draw_lines(app_state *app, uint32_t scroll_line)
     ImGuiListClipper_End(clipper);
     ImGuiListClipper_destroy(clipper);
     if (!igIsMouseDown_Nil(ImGuiMouseButton_Left))
-        app->src_dragging = false;
+        view->src_dragging = false;
     if (open_menu)
         igOpenPopup_Str("source_menu", 0);
-    menu_toggle = source_menu(app);
-    if (menu_toggle)
-        toggle = menu_toggle;
+    source_menu(app, view);
     igEndTable();
     return toggle;
 }
 
-void pane_source(app_state *app)
+void pane_source(app_state *app, cpu_view *view)
 {
     uint32_t scroll_line;
     uint32_t toggle;
+    uint32_t found;
+    bool     focused;
 
     scroll_line = 0;
     toggle = 0;
     if (!app->show_source)
         return;
-    if (!igBegin(WIN_SOURCE, &app->show_source, 0) || !app->dbg) {
+    if (!pane_begin(app, view, WIN_SOURCE, PANE_SOURCE, &app->show_source) || !app->dbg) {
         igEnd();
-        app->scroll_mask &= ~PANE_SOURCE;
+        view->scroll_mask &= ~PANE_SOURCE;
         return;
     }
 
-    if ((app->scroll_mask & PANE_SOURCE) || app->src_refresh ||
-        app->src_module_count != dbg_module_count(app->dbg))
-        scroll_line = follow_selection(app);
-    app->scroll_mask &= ~PANE_SOURCE;
+    if ((view->scroll_mask & PANE_SOURCE) || view->src_refresh ||
+        view->src_module_count != dbg_module_count(app->dbg))
+        scroll_line = follow_selection(app, view);
+    view->scroll_mask &= ~PANE_SOURCE;
 
-    if (!app->src_file[0]) {
+    if (!view->src_file[0]) {
         if (dbg_module_count(app->dbg))
-            igTextDisabled("No source line for %016" PRIx64 ".", app->selected);
+            igTextDisabled("No source line for %016" PRIx64 ".", view->selected);
         else
-            igTextDisabled("No symbols. Load them with lds <file> <base | start end>.");
-    } else if (!app->src_found) {
-        igTextWrapped("Source file not found: %s", app->src_file);
+            igTextDisabled("No symbols. Load them with load <file> <base | start end>.");
+    } else if (!view->src_found) {
+        igTextWrapped("Source file not found: %s", view->src_file);
         if (igButton("Set source folders...", v2(0, 0)))
             app->open_paths = true;
     } else {
-        toggle = draw_lines(app, scroll_line);
-        if (igIsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
-            if (igIsKeyChordPressed_Nil(ImGuiKey_F2) && app->src_sel_line)
-                toggle = app->src_sel_line;
+        focused = igIsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+        found = find_bar(view, focused);
+        if (found) {
+            view->src_sel_line = found;
+            view->src_sel_anchor = found;
+            scroll_line = found;
+        }
+        toggle = draw_lines(app, view, scroll_line);
+        /* Not while typing in the find box: there Ctrl+C copies its text. */
+        if (focused && !igIsAnyItemActive()) {
+            if (igIsKeyChordPressed_Nil(ImGuiKey_F2) && view->src_sel_line)
+                toggle = view->src_sel_line;
             if (igIsKeyChordPressed_Nil(ImGuiMod_Ctrl | ImGuiKey_C))
-                copy_lines(app);
+                copy_lines(view);
         }
     }
     igEnd();
 
     /* After the table: the command may change breakpoints and the selection. */
     if (toggle)
-        toggle_line(app, toggle);
+        toggle_line(app, view, toggle);
 }

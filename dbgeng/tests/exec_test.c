@@ -4,6 +4,7 @@
 #include "dbg.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static char out[8192];
@@ -104,11 +105,11 @@ static uint32_t str_add(blob *strs, const char *text)
  * helper [1100,1120); global gTable (EFI_THING) at rva 2000. */
 static int write_ids_v2(const char *path, int corrupt)
 {
-    static blob strs, file, func, line, type, memb, var, gvar, loc, cfa, out;
+    static blob strs, file, func, line, type, memb, var, gvar, loc, caller_sp, out;
     struct { const char *tag; blob *b; uint32_t entry; } sections[] = {
         { "STRS", &strs, 1 }, { "FILE", &file, 4 }, { "FUNC", &func, 40 }, { "LINE", &line, 24 },
         { "TYPE", &type, 28 }, { "MEMB", &memb, 24 }, { "VAR ", &var, 40 }, { "GVAR", &gvar, 40 },
-        { "LOC ", &loc, 32 }, { "CFA ", &cfa, 24 },
+        { "LOC ", &loc, 32 }, { "CFA ", &caller_sp, 24 },
     };
     uint32_t count = (uint32_t)(sizeof sections / sizeof sections[0]);
     uint64_t offset;
@@ -118,7 +119,7 @@ static int write_ids_v2(const char *path, int corrupt)
     memset(&strs, 0, sizeof strs); memset(&file, 0, sizeof file); memset(&func, 0, sizeof func);
     memset(&line, 0, sizeof line); memset(&type, 0, sizeof type); memset(&memb, 0, sizeof memb);
     memset(&var, 0, sizeof var); memset(&gvar, 0, sizeof gvar); memset(&loc, 0, sizeof loc);
-    memset(&cfa, 0, sizeof cfa); memset(&out, 0, sizeof out);
+    memset(&caller_sp, 0, sizeof caller_sp); memset(&out, 0, sizeof out);
     put8(&strs, 0);
 
     put32v(&file, str_add(&strs, "test_v2.c"));
@@ -163,9 +164,9 @@ static int write_ids_v2(const char *path, int corrupt)
     put32v(&gvar, str_add(&strs, "gTable")); put32v(&gvar, 2); put32v(&gvar, 4); put32v(&gvar, 2);
     put32v(&gvar, 1); put32v(&gvar, 0); put64v(&gvar, 0); put64v(&gvar, 0);
 
-    put64v(&cfa, 0x1001); put32v(&cfa, str_add(&strs, "rsp")); put32v(&cfa, 0); put64v(&cfa, 0x10);
-    put64v(&cfa, 0x1000); put32v(&cfa, str_add(&strs, "rsp")); put32v(&cfa, 0); put64v(&cfa, 8);
-    put64v(&cfa, 0x1100); put32v(&cfa, str_add(&strs, "rsp")); put32v(&cfa, 0); put64v(&cfa, 8);
+    put64v(&caller_sp, 0x1001); put32v(&caller_sp, str_add(&strs, "rsp")); put32v(&caller_sp, 0); put64v(&caller_sp, 0x10);
+    put64v(&caller_sp, 0x1000); put32v(&caller_sp, str_add(&strs, "rsp")); put32v(&caller_sp, 0); put64v(&caller_sp, 8);
+    put64v(&caller_sp, 0x1100); put32v(&caller_sp, str_add(&strs, "rsp")); put32v(&caller_sp, 0); put64v(&caller_sp, 8);
 
     put_bytes(&out, "EIDS", 4); put32v(&out, 2); put32v(&out, count); put32v(&out, 0);
     put64v(&out, 0x3000);
@@ -188,12 +189,130 @@ static int write_ids_v2(const char *path, int corrupt)
     return 1;
 }
 
+static int write_ids_span(const char *path)
+{
+    static blob strs, file, func, type, span, out;
+    struct { const char *tag; blob *b; uint32_t entry; } sections[] = {
+        { "STRS", &strs, 1 }, { "FILE", &file, 4 }, { "FUNC", &func, 40 }, { "TYPE", &type, 28 },
+        { "SPAN", &span, 16 },
+    };
+    uint32_t count = (uint32_t)(sizeof sections / sizeof sections[0]);
+    uint64_t offset;
+    uint32_t i;
+    FILE    *f;
+
+    memset(&strs, 0, sizeof strs); memset(&file, 0, sizeof file); memset(&func, 0, sizeof func);
+    memset(&type, 0, sizeof type); memset(&span, 0, sizeof span); memset(&out, 0, sizeof out);
+    put8(&strs, 0);
+
+    put32v(&file, str_add(&strs, "linked.c"));
+    put64v(&func, 0xffffffffe1000000ull); put64v(&func, 0xffffffffe1000010ull);
+    put32v(&func, str_add(&strs, "entry"));
+    for (i = 0; i < 5; i++) put32v(&func, 0);
+    put8(&type, 0); put8(&type, 0); put16v(&type, 0);
+    for (i = 0; i < 6; i++) put32v(&type, 0);
+    put64v(&span, 0xffffffffe1000000ull); put64v(&span, 0xffffffffe1001000ull);
+
+    put_bytes(&out, "EIDS", 4); put32v(&out, 2); put32v(&out, count); put32v(&out, 0);
+    put64v(&out, 0xffffffffffa080f0ull);
+    offset = 24 + 24 * (uint64_t)count;
+    for (i = 0; i < count; i++) {
+        put_bytes(&out, sections[i].tag, 4);
+        put32v(&out, sections[i].entry);
+        put64v(&out, offset);
+        put64v(&out, sections[i].b->len);
+        offset += sections[i].b->len;
+    }
+    for (i = 0; i < count; i++)
+        put_bytes(&out, sections[i].b->data, sections[i].b->len);
+
+    f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    fwrite(out.data, 1, out.len, f);
+    fclose(f);
+    return 1;
+}
+
 static void check(int ok, const char *what)
 {
     if (!ok) {
         printf("FAIL: %s\n", what);
         failures++;
     }
+}
+
+static uint32_t line_of(const sym_module *module, uint64_t addr, uint32_t *file)
+{
+    uint32_t index;
+
+    for (index = 0; index < module->pub.line_count; index++)
+        if (module->lines[index].start <= addr && addr < module->lines[index].end) {
+            *file = module->lines[index].file;
+            return module->lines[index].line;
+        }
+    return 0;
+}
+
+static void inline_tests(void)
+{
+    sym_module  module;
+    sym_builder builder;
+    uint32_t    file_a;
+    uint32_t    file_b;
+    uint32_t    outer;
+    uint32_t    inner;
+    uint32_t    file;
+    uint32_t    index;
+
+    memset(&module, 0, sizeof module);
+    symbuild_init(&builder, &module);
+    file_a = symbuild_file(&builder, "a.c", 3);
+    file_b = symbuild_file(&builder, "b.c", 3);
+    symbuild_func(&builder, 0x1000, 0x1100, "caller", 6);
+    symbuild_line(&builder, 0x1000, 0x1100, 10, file_a);
+    outer = symbuild_inline(&builder, "Outer", 5, SYM_NO_INLINE, 1);
+    inner = symbuild_inline(&builder, "Inner", 5, outer, 2);
+    symbuild_inline_range(&builder, outer, 0x1020, 0x1060);
+    symbuild_inline_line(&builder, 0x1020, 0x1040, 50, file_b, 1);
+    symbuild_inline_line(&builder, 0x1040, 0x1060, 51, file_b, 1);
+    symbuild_inline_range(&builder, inner, 0x1030, 0x1038);
+    symbuild_inline_line(&builder, 0x1030, 0x1038, 70, file_b, 2);
+    check(symbuild_finish(&builder) == DBG_OK, "inline: symbuild_finish");
+
+    check(line_of(&module, 0x1010, &file) == 10 && file == file_a, "inline: line before site");
+    check(line_of(&module, 0x1025, &file) == 50 && file == file_b, "inline: outer site line");
+    check(line_of(&module, 0x1034, &file) == 70, "inline: inner site wins");
+    check(line_of(&module, 0x1039, &file) == 50, "inline: outer resumes after inner");
+    check(line_of(&module, 0x1045, &file) == 51, "inline: outer second line");
+    check(line_of(&module, 0x1070, &file) == 10 && file == file_a, "inline: caller tail kept");
+
+    check(sym_inline_at(&module, 0x1034) == inner, "inline: innermost site");
+    check(sym_inline_at(&module, 0x1025) == outer, "inline: outer site");
+    check(sym_inline_at(&module, 0x1070) == SYM_NO_INLINE, "inline: no site in caller");
+    check(sym_inline_depth(&module, 0x1034) == 2 && sym_inline_depth(&module, 0x1039) == 1,
+          "inline: depth");
+    check(module.inlines[outer].call_file == file_a && module.inlines[outer].call_line == 10,
+          "inline: outer call site from caller lines");
+    check(module.inlines[inner].call_file == file_b && module.inlines[inner].call_line == 50,
+          "inline: inner call site from outer lines");
+    check(module.inlines[inner].parent == outer && module.inlines[outer].entry == 0x1020,
+          "inline: parent and entry");
+
+    for (index = 0; index < module.file_count; index++)
+        free(module.files[index].path);
+    free(module.files);
+    free(module.funcs);
+    free(module.lines);
+    free(module.inlines);
+    free(module.inline_ranges);
+    free(module.strings);
+    free(module.types);
+    free(module.members);
+    free(module.enumerators);
+    free(module.vars);
+    free(module.globals);
+    free(module.locations);
 }
 
 static void ids_v2_tests(dbg_ctx *dbg)
@@ -207,12 +326,25 @@ static void ids_v2_tests(dbg_ctx *dbg)
         check(0, "cannot write the v2 test files");
         return;
     }
-    EXPECT("lds exec_test_v2.ids 600000", DBG_OK,
+    EXPECT("load exec_test_v2.ids 600000", DBG_OK,
            "2 functions, 3 lines, 3 types, 2 locals, 1 globals");
     EXPECT("ln 601007",             DBG_OK, "exec_test_v2!main+0x7");
     EXPECT("ln 601007",             DBG_OK, "test_v2.c(11)");
     EXPECT("x exec_test_v2!*",      DBG_OK, "2 symbols");
-    EXPECT("lds exec_test_bad.ids 700000", DBG_E_BADARG, "corrupt .ids file (TYPE)");
+    EXPECT("dt EFI_THING",          DBG_OK, "exec_test_v2!EFI_THING, size 0x10");
+    EXPECT("dt struct EFI_THING",   DBG_OK, "   +0x000 Value                    : uint32_t");
+    EXPECT("dt exec_test_v2!EFI_THING", DBG_OK, "   +0x008 Next                     : EFI_THING *");
+    EXPECT("dt -r EFI_THING",       DBG_OK, "+0x008 Next");
+    EXPECT("dt NoSuchType",         DBG_E_BADARG, "unknown type 'NoSuchType'");
+    EXPECT("dt nosuch!EFI_THING",   DBG_E_BADARG, "unknown type 'nosuch!EFI_THING'");
+    EXPECT("dt EFI_THING 1000",     DBG_OK, "(EFI_THING) {...}  @ 0x0000000000001000\n"
+           "connection to the target was lost\n"
+           "   +0x000 Value                    : <memory not accessible at 0x0000000000001000> uint32_t\n"
+           "   +0x008 Next                     : <memory not accessible at 0x0000000000001008> EFI_THING *");
+    EXPECT("dt EFI_THING 1000",     DBG_E_BADARG, "not connected");
+    EXPECT("dt EFI_THING 1000 2",   DBG_E_BADARG, "unexpected '2'");
+    EXPECT("dt",                    DBG_E_BADARG, "expected a type name");
+    EXPECT("load exec_test_bad.ids 700000", DBG_E_BADARG, "corrupt .ids file (TYPE)");
 
     module = NULL;
     for (index = 0; index < dbg->module_count; index++)
@@ -223,13 +355,13 @@ static void ids_v2_tests(dbg_ctx *dbg)
         return;
     func = module->funcs;
     check(func->start == 0x601000 && !strcmp(func->name, "main") && func->var_count == 2 &&
-          func->cfa_count == 2, "main function record");
+          func->caller_sp_count == 2, "main function record");
     check(!strcmp(module->vars[func->first_var].name, "count") &&
-          module->locations[module->vars[0].first_loc].kind == SYM_LOC_CFA &&
-          module->locations[module->vars[0].first_loc].offset == -0x18, "count: CFA-0x18");
+          module->locations[module->vars[0].first_loc].kind == SYM_LOC_CALLER_SP &&
+          module->locations[module->vars[0].first_loc].offset == -0x18, "count: caller_sp-0x18");
     check(module->locations[module->vars[1].first_loc].kind == SYM_LOC_REGISTER &&
           module->locations[module->vars[1].first_loc].reg != NULL, "ctx: register rcx");
-    check(module->cfas[0].reg != NULL && module->cfas[0].offset == 0x10, "CFA rule rsp+0x10");
+    check(module->caller_sps[0].reg != NULL && module->caller_sps[0].offset == 0x10, "caller sp rule rsp+0x10");
     thing = &module->types[2];
     check(thing->kind == SYM_TYPE_STRUCT && !strcmp(thing->name, "EFI_THING") &&
           thing->member_count == 2 &&
@@ -240,25 +372,44 @@ static void ids_v2_tests(dbg_ctx *dbg)
           module->locations[module->globals[0].first_loc].offset == 0x2000, "gTable at rva 2000");
     remove("exec_test_v2.ids");
     remove("exec_test_bad.ids");
+
+    if (!write_ids_span("exec_test_span.ids")) {
+        check(0, "cannot write the SPAN test file");
+        return;
+    }
+    EXPECT("load exec_test_span.ids 6725c000", DBG_OK, "4825c000-4825d000, 1 functions");
+    EXPECT("ln 4825c007",                       DBG_OK, "exec_test_span!entry+0x7");
+    remove("exec_test_span.ids");
 }
 
 static void symbol_tests(dbg_ctx *dbg)
 {
     dbg_source source;
     uint64_t   addr = 0;
+    char       error[160];
 
     if (!write_ids("exec_test_sym.ids", 1) || !write_ids("exec_test_old.ids", 0)) {
         printf("FAIL: cannot write test .ids files\n");
         failures++;
         return;
     }
-    EXPECT("lds exec_test_sym.ids 400000", DBG_OK, "2 functions, 3 lines");
+    EXPECT("load exec_test_sym.ids 400000", DBG_OK, "2 functions, 3 lines");
     EXPECT("lm",                    DBG_OK, "exec_test_sym");
     EXPECT("? main",                DBG_OK, "00000000`00401000");
     EXPECT("? exec_test_sym!helper+4", DBG_OK, "00000000`00401104");
     EXPECT("? exec_test_sym",       DBG_OK, "00000000`00400000");
     EXPECT("? rax!=0",              DBG_OK, ": 1 =");
     EXPECT("? nosuch!main",         DBG_E_BADARG, "unknown symbol 'nosuch!main'");
+    EXPECT("? nosuch-mod.x!main",   DBG_E_BADARG, "unknown symbol 'nosuch-mod.x!main'");
+    EXPECT("? 10-4",                DBG_OK, "00000000`0000000c");
+    check(dbg_eval_addr(dbg, "exec_test_sym!helper+4", &addr, error, sizeof error) == DBG_OK &&
+          addr == 0x401104, "dbg_eval_addr: symbol + offset");
+    check(dbg_eval_addr(dbg, " 401000 ", &addr, error, sizeof error) == DBG_OK &&
+          addr == 0x401000, "dbg_eval_addr: number");
+    check(dbg_eval_addr(dbg, "main zzz", &addr, error, sizeof error) == DBG_E_BADARG &&
+          strstr(error, "unexpected 'zzz'") != NULL, "dbg_eval_addr: trailing text");
+    check(dbg_eval_addr(dbg, "nosuch!main", &addr, error, sizeof error) == DBG_E_BADARG &&
+          strstr(error, "unknown symbol") != NULL, "dbg_eval_addr: unknown symbol");
     EXPECT("ln 401007",             DBG_OK, "exec_test_sym!main+0x7");
     EXPECT("ln 401007",             DBG_OK, "test_source.c(11) [file not found");
     EXPECT("ln 401110",             DBG_OK, "exec_test_sym!helper+0x10");
@@ -274,12 +425,20 @@ static void symbol_tests(dbg_ctx *dbg)
         printf("FAIL: dbg_source_at past the last line\n");
         failures++;
     }
-    if (dbg_line_addr(dbg, "test_source.c", 12, &addr) != DBG_OK || addr != 0x401100) {
+    if (dbg_line_addr(dbg, "test_source.c", 12, 0, &addr) != DBG_OK || addr != 0x401100) {
         printf("FAIL: dbg_line_addr 12 -> %llx\n", (unsigned long long)addr);
         failures++;
     }
 
-    EXPECT("lds exec_test_sym 500000", DBG_OK, "unloading exec_test_sym");
+    EXPECT("load exec_test_sym 500000", DBG_OK, "Module added with name exec_test_sym: 00500000");
+    if (dbg_module_count(dbg) != 2) {
+        printf("FAIL: duplicate module count %d\n", dbg_module_count(dbg));
+        failures++;
+    }
+    EXPECT("x *",                   DBG_OK, "4 symbols");
+    EXPECT("unload exec_test_sym",  DBG_E_BADARG, "loaded more than once");
+    EXPECT("unload 401000",         DBG_OK, "unloading exec_test_sym");
+    EXPECT("load exec_test_sym 500000", DBG_OK, "unloading exec_test_sym");
     EXPECT("? main",                DBG_OK, "00000000`00501000");
     EXPECT("x exec_test_sym!m*",    DBG_OK, "00000000`00501000 exec_test_sym!main");
     EXPECT("x exec_test_sym!m*",    DBG_OK, "1 symbol\n");
@@ -290,13 +449,27 @@ static void symbol_tests(dbg_ctx *dbg)
     EXPECT("x nosuch!*",            DBG_OK, "0 symbols");
     EXPECT("x z*",                  DBG_OK, "0 symbols");
     EXPECT("x",                     DBG_E_BADARG, "expected a pattern");
-    EXPECT("lds exec_test_old.ids 0", DBG_E_BADARG, "not an .ids, .pdb or ELF file");
-    EXPECT("lds nosuch.ids 0",      DBG_E_BADARG, "symbol file not found");
-    EXPECT("lds exec_test_sym.ids", DBG_E_BADARG, "expected a base address");
+    EXPECT("load exec_test_old.ids 0", DBG_E_BADARG, "not an .ids, .pdb or ELF file");
+    EXPECT("load nosuch.ids 0",      DBG_E_BADARG, "symbol file not found");
+    EXPECT("load exec_test_sym.ids", DBG_E_BADARG, "expected a base address");
     EXPECT(".sympath \"a;b\"; .sympath", DBG_OK, "symbol path: a;b");
     EXPECT(".srcpath \"\"",         DBG_OK, "source path: \n");
     if (dbg_module_count(dbg) != 1) {
         printf("FAIL: module count %d\n", dbg_module_count(dbg));
+        failures++;
+    }
+
+    EXPECT("!idt 100",              DBG_E_BADARG, "vectors are 0-ff");
+    EXPECT("unload",                DBG_E_BADARG, "expected a module name");
+    EXPECT("unload 600000",         DBG_E_BADARG, "no loaded module at 600000");
+    EXPECT("unload 501000",         DBG_OK, "unloading exec_test_sym");
+    EXPECT("load exec_test_sym.ids 400000", DBG_OK, "2 functions, 3 lines");
+    EXPECT("unload EXEC_TEST_SYM",  DBG_OK, "unloading exec_test_sym");
+    EXPECT("load exec_test_sym.ids 400000", DBG_OK, "2 functions, 3 lines");
+    EXPECT("unload *",              DBG_OK, "unloading exec_test_sym");
+    EXPECT("unload *",              DBG_OK, "no symbols loaded");
+    if (dbg_module_count(dbg) != 0) {
+        printf("FAIL: module count after unload %d\n", dbg_module_count(dbg));
         failures++;
     }
     remove("exec_test_sym.ids");
@@ -361,6 +534,7 @@ int main(void)
 
     symbol_tests(dbg);
     ids_v2_tests(dbg);
+    inline_tests();
 
     /* state checks */
     dbg->state = DBG_STATE_RUNNING;

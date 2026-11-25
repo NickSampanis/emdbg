@@ -1000,6 +1000,8 @@ static void free_reader(IN OUT dwarf_reader *reader)
     free(reader->tables);
     free(reader->units);
     free(reader->functions);
+    free(reader->call_sites);
+    free(reader->inline_dies);
     dwarf_types_free(reader);
 }
 
@@ -1032,6 +1034,8 @@ dbg_status dwarf_parse(IN dbg_ctx *dbg, IN const dwarf_input *input, IN OUT sym_
         dwarf_unit_functions(&reader, &reader.units[index]);
         if (reader.units[index].has_stmt_list && !lines_done(&reader, index))
             dwarf_unit_lines(&reader, &reader.units[index]);
+        dwarf_unit_call_files(&reader, &reader.units[index]);
+        reader.call_site_count = 0;
         status = builder->status;
     }
     for (index = 0; status == DBG_OK && index < reader.unit_count; index++) {

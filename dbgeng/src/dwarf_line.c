@@ -473,6 +473,34 @@ static void run_program(IN OUT line_program *program, IN OUT dwarf_cursor *curso
     }
 }
 
+void dwarf_unit_call_files(IN OUT dwarf_reader *reader, IN const dwarf_unit *unit)
+{
+    line_program     program;
+    dwarf_cursor     cursor;
+    dwarf_call_site *call;
+    uint32_t         index;
+    uint32_t         file;
+
+    if (!reader->call_site_count || !unit->has_stmt_list)
+        return;
+    memset(&program, 0, sizeof program);
+    program.reader = reader;
+    program.unit = unit;
+    dwarf_cursor_init(&cursor, reader, DWARF_LINE, unit->stmt_list);
+    cursor.addr_size = unit->addr_size;
+    if (read_header(&program, &cursor)) {
+        for (index = 0; index < reader->call_site_count; index++) {
+            call = &reader->call_sites[index];
+            file = file_index(&program, call->file);
+            if (file != LINE_NO_FILE)
+                symbuild_inline_call(reader->builder, call->site, file, call->line);
+        }
+    }
+    reader->call_site_count = 0;
+    free(program.dirs);
+    free(program.files);
+}
+
 void dwarf_unit_lines(IN OUT dwarf_reader *reader, IN const dwarf_unit *unit)
 {
     line_program program;

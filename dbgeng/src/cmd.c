@@ -1,4 +1,5 @@
 #include "cmd.h"
+#include "xlate.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -32,12 +33,20 @@ enum { STACK_PLAIN, STACK_CALLS, STACK_VERBOSE };
 static const char *const path_kinds[] = { "symbol", "source", "executable" };
 
 enum {
-    CMD_TARGET  = 1 << 0,
-    CMD_STOPPED = 1 << 1,
-    CMD_REPEAT  = 1 << 2,
+    CMD_TARGET     = 1 << 0,
+    CMD_STOPPED    = 1 << 1,
+    CMD_REPEAT     = 1 << 2,
+    CMD_RUN        = 1 << 3,
+    CMD_CPU_FILTER = 1 << 4,
+    CMD_VM         = 1 << 5,
+    CMD_EXEC_CTX   = 1 << 6,
+    CMD_EXEC_NOARG = 1 << 7,
 };
 
 typedef dbg_status (*cmd_fn)(IN dbg_ctx *dbg, IN cmd_args *args, IN uintptr_t arg);
+
+static dbg_status exec_command(IN OUT dbg_ctx *dbg, IN const char *line, IN const char *cmd,
+                               OPT_IN const dbg_cpu_set *cpus);
 
 typedef struct cmd_def {
     const char *name;
@@ -134,13 +143,104 @@ static void hex64(OUT char *buf, IN size_t cap, IN uint64_t value)
     snprintf(buf, cap, "%08" PRIx32 "`%08" PRIx32, (uint32_t)(value >> 32), (uint32_t)value);
 }
 
+/* Walk the set to return number of cpus in it */
+static uint16_t dbg_cpu_set_get_count(IN dbg_ctx *dbg, IN const dbg_cpu_set *set, OPT_OUT uint16_t *last)
+{
+    uint16_t total;
+    uint16_t count;
+    uint16_t cpu;
+
+    total = dbg_cpu_count(dbg);
+    count = 0;
+    for (cpu = 0; cpu < total && cpu < DBG_MAX_CPUS; cpu++) {
+        if (!dbg_cpu_set_has(set, cpu))
+            continue;
+        count++;
+        if (last)
+            *last = cpu;
+    }
+    return count;
+}
+
+static const char *cpu_unreadable(IN dbg_ctx *dbg, IN uint16_t cpu)
+{
+    if (dbg_cpu_held(dbg, cpu))
+        return "held, but this target cannot read held processors while others run";
+    return "running";
+}
+
+static uint16_t held_list(IN dbg_ctx *dbg, OUT char *list, IN size_t size)
+{
+    uint16_t count;
+    uint16_t cpu;
+    size_t   len;
+
+    count = 0;
+    len = 0;
+    list[0] = '\0';
+    for (cpu = 0; cpu < dbg_cpu_count(dbg); cpu++) {
+        if (!dbg_cpu_held(dbg, cpu))
+            continue;
+        if (len + 8 < size)
+            len += (size_t)snprintf(list + len, size - len, " %x", cpu);
+        count++;
+    }
+    return count;
+}
+
 static dbg_status cmd_go(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     dbg_status status;
+    uint16_t   held;
+    char       list[128];
 
     (void)arg;
+    if (args->cpus)
+        return cmd_fail(args, NULL, "g runs every processor that is not held (~<n> hold)");
     status = arg_end(args);
-    return status != DBG_OK ? status : dbg_continue(dbg);
+    if (status != DBG_OK)
+        return status;
+    held = held_list(dbg, list, sizeof list);
+    if (held && held == dbg_cpu_count(dbg))
+        return cmd_fail(args, NULL, "every processor is held (~* unhold)");
+    if (held)
+        dbg_out(dbg, DBG_OUT_NORMAL, "held, staying where they are:%s\n", list);
+    return dbg_continue(dbg);
+}
+
+static dbg_status cmd_hold(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    const dbg_cpu_set *cpus;
+    dbg_cpu_set        current;
+    dbg_status         status;
+    uint16_t           cpu;
+    char               list[128];
+
+    status = arg_end(args);
+    if (status != DBG_OK)
+        return status;
+    if (dbg_get_state(dbg) != DBG_STATE_STOPPED)
+        return cmd_fail(args, NULL, "the target is running (use pause)");
+    if (arg && !dbg_target_has_run_set(dbg))
+        return cmd_fail(args, NULL, "the target cannot run only some of its processors");
+    cpus = args->cpus;
+    if (!cpus) {
+        dbg_cpu_set_none(&current);
+        dbg_cpu_set_add(&current, dbg_current_cpu(dbg));
+        cpus = &current;
+    }
+    for (cpu = 0; cpu < dbg_cpu_count(dbg); cpu++) {
+        if (!dbg_cpu_set_has(cpus, cpu))
+            continue;
+        status = arg ? dbg_cpu_hold(dbg, cpu) : dbg_cpu_unhold(dbg, cpu);
+        if (status != DBG_OK)
+            return status;
+    }
+    if (held_list(dbg, list, sizeof list))
+        dbg_out(dbg, DBG_OUT_NORMAL, "held:%s\n", list);
+    else
+        dbg_out(dbg, DBG_OUT_NORMAL, "no processor is held\n");
+    return DBG_OK;
 }
 
 static void print_insn(IN dbg_ctx *dbg, IN const dbg_insn *insn)
@@ -171,11 +271,14 @@ static void print_location(IN OUT dbg_ctx *dbg)
     dbg_insn   insn;
     dbg_source source;
     uint32_t   count;
+    uint8_t    saved_space;
     char       addr_text[24];
 
     count = 0;
-    if (dbg_get_state(dbg) != DBG_STATE_STOPPED)
+    if (!dbg_cpu_stopped(dbg, dbg_current_cpu(dbg)))
         return;
+    saved_space = dbg->space;
+    dbg->space = (uint8_t)dbg_exec_space(dbg);
     if (dbg_source_at(dbg, dbg_pc(dbg), &source))
         dbg_out(dbg, DBG_OUT_NORMAL, "%s(%u)\n", source.file, source.line);
     if (dbg_disasm(dbg, dbg_pc(dbg), &insn, 1, &count) == DBG_OK && count == 1) {
@@ -184,6 +287,7 @@ static void print_location(IN OUT dbg_ctx *dbg)
         hex64(addr_text, sizeof addr_text, dbg_pc(dbg));
         dbg_out(dbg, DBG_OUT_NORMAL, "%s ??\n", addr_text);
     }
+    dbg->space = saved_space;
 }
 
 static dbg_status step_by_kind(IN OUT dbg_ctx *dbg, IN uintptr_t kind)
@@ -206,17 +310,66 @@ static dbg_status step_by_kind(IN OUT dbg_ctx *dbg, IN uintptr_t kind)
     }
 }
 
+static bool is_single_step(IN dbg_ctx *dbg, IN uintptr_t kind)
+{
+    return kind == STEP_INTO && !dbg_get_source_step(dbg);
+}
+
+static void step_pending(IN dbg_ctx *dbg, IN uint16_t cpu, IN uintptr_t kind)
+{
+    dbg_out(dbg, DBG_OUT_NORMAL,
+            "CPU %x has not finished the step yet%s: the target runs until it does\n", cpu,
+            is_single_step(dbg, kind) ? " (a halted processor waits for an interrupt)" : "");
+}
+
 static dbg_status cmd_step(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     dbg_status status;
+    uint16_t   cpu;
 
     status = arg_end(args);
     if (status != DBG_OK)
         return status;
+    cpu = dbg_current_cpu(dbg);
+    if (args->cpus && dbg_cpu_set_get_count(dbg, args->cpus, &cpu) > 1)
+        return cmd_fail(args, NULL, "a step runs one processor: use ~<n>");
+    if (dbg_get_state(dbg) != DBG_STATE_STOPPED)
+        return cmd_fail(args, NULL, "the target is running (use pause)");
+    if (dbg_cpu_held(dbg, cpu))
+        return cmd_fail(args, NULL, "CPU %x is held (~%x unhold)", cpu, cpu);
+    status = dbg_set_cpu(dbg, cpu);
+    if (status != DBG_OK)
+        return status;
     status = step_by_kind(dbg, arg);
-    if (status == DBG_OK)
-        print_location(dbg);
-    return status;
+    if (status != DBG_OK)
+        return status;
+    if (dbg_get_state(dbg) == DBG_STATE_RUNNING) {
+        step_pending(dbg, cpu, arg);
+        return DBG_OK;
+    }
+    print_location(dbg);
+    return DBG_OK;
+}
+
+static dbg_status cmd_wake(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    dbg_status status;
+    uint16_t   cpu;
+
+    (void)arg;
+    status = arg_end(args);
+    if (status != DBG_OK)
+        return status;
+    cpu = dbg_current_cpu(dbg);
+    if (args->cpus && dbg_cpu_set_get_count(dbg, args->cpus, &cpu) > 1)
+        return cmd_fail(args, NULL, "wake waits for one processor: use ~<n>");
+    if (dbg_get_state(dbg) != DBG_STATE_STOPPED)
+        return cmd_fail(args, NULL, "the target is running (use pause)");
+    if (dbg_cpu_held(dbg, cpu))
+        return cmd_fail(args, NULL, "CPU %x is held (~%x unhold)", cpu, cpu);
+    if (!dbg_target_has_continue_step(dbg))
+        return cmd_fail(args, NULL, "the target cannot step one processor while the others run");
+    return dbg_continue_wake(dbg, cpu);
 }
 
 static dbg_status cmd_source_mode(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
@@ -232,6 +385,94 @@ static dbg_status cmd_source_mode(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN
     return DBG_OK;
 }
 
+static void print_source_link(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN bool first)
+{
+    dbg_source source;
+    dbg_symbol symbol;
+    char       name[160];
+
+    if (!first && (!dbg_sym_name(dbg, addr, &symbol) || !symbol.function || symbol.offset))
+        return;
+    if (!dbg_source_at(dbg, addr, &source))
+        return;
+    if (!dbg_sym_format(dbg, addr, name, sizeof name))
+        hex64(name, sizeof name, addr);
+    dbg_out(dbg, DBG_OUT_SOURCE_LINK, "%s [%s @ %u]:\n", name, source.file, source.line);
+}
+
+static dbg_status arg_unasm(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN bool have_last,
+                            IN uint64_t last, OUT uint64_t *addr, OUT uint64_t *count)
+{
+    dbg_status status;
+
+    *count = 8;
+    if (cmd_at_end(args)) {
+        if (have_last)
+            *addr = last;
+        else if (dbg_cpu_stopped(dbg, dbg_current_cpu(dbg)) && space_regs(dbg))
+            *addr = space_pc(dbg);
+        else
+            return cmd_fail(args, NULL, "expected an address");
+    } else {
+        status = expr_eval(dbg, args, addr);
+        if (status != DBG_OK)
+            return status;
+        if (!cmd_at_end(args)) {
+            if (*args->cursor != 'l' && *args->cursor != 'L')
+                return cmd_fail(args, NULL, "expected L<count>");
+            args->cursor++;
+            status = expr_eval(dbg, args, count);
+            if (status != DBG_OK)
+                return status;
+        }
+        status = arg_end(args);
+        if (status != DBG_OK)
+            return status;
+    }
+    if (*count == 0 || *count > 4096)
+        return cmd_fail(args, NULL, "count must be 1 to 0x1000 instructions");
+    return DBG_OK;
+}
+
+static dbg_status cmd_unasm_back(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    dbg_insn  *insns;
+    uint64_t   addr;
+    uint64_t   count;
+    uint32_t   decoded;
+    uint32_t   index;
+    bool       exact;
+    dbg_status status;
+
+    (void)arg;
+    status = arg_unasm(dbg, args, dbg->have_prev_unasm && dbg->unasm_space == dbg->space,
+                       dbg->prev_unasm, &addr, &count);
+    if (status != DBG_OK)
+        return status;
+    insns = malloc((size_t)count * sizeof *insns);
+    if (!insns)
+        return DBG_E_NOMEM;
+    status = dbg_disasm_back(dbg, addr, insns, (uint32_t)count, &decoded, &exact);
+    if (status == DBG_OK && !decoded)
+        status = cmd_fail(args, NULL, "cannot find the instructions before %" PRIx64, addr);
+    if (status != DBG_OK) {
+        free(insns);
+        return status;
+    }
+    if (!exact)
+        dbg_out(dbg, DBG_OUT_NORMAL,
+                "no symbols or unwind data here: the first instructions are a best guess\n");
+    for (index = 0; index < decoded; index++) {
+        print_source_link(dbg, insns[index].addr, index == 0);
+        print_insn(dbg, &insns[index]);
+    }
+    dbg->prev_unasm = insns[0].addr;
+    dbg->have_prev_unasm = true;
+    dbg->unasm_space = dbg->space;
+    free(insns);
+    return DBG_OK;
+}
+
 static dbg_status cmd_unasm(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     dbg_insn   insns[32];
@@ -240,43 +481,26 @@ static dbg_status cmd_unasm(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintp
     uint32_t   decoded;
     uint32_t   index;
     uint32_t   want;
+    bool       first;
     dbg_status status;
-
+   
     (void)arg;
-    count = 8;
-    if (cmd_at_end(args)) {
-        if (dbg->have_next_unasm)
-            addr = dbg->next_unasm;
-        else if (dbg_get_state(dbg) == DBG_STATE_STOPPED)
-            addr = dbg_pc(dbg);
-        else
-            return cmd_fail(args, NULL, "expected an address");
-    } else {
-        status = expr_eval(dbg, args, &addr);
-        if (status != DBG_OK)
-            return status;
-        if (!cmd_at_end(args)) {
-            if (*args->cursor != 'l' && *args->cursor != 'L')
-                return cmd_fail(args, NULL, "expected L<count>");
-            args->cursor++;
-            status = expr_eval(dbg, args, &count);
-            if (status != DBG_OK)
-                return status;
-        }
-        status = arg_end(args);
-        if (status != DBG_OK)
-            return status;
-    }
-    if (count == 0 || count > 4096)
-        return cmd_fail(args, NULL, "count must be 1 to 0x1000 instructions");
+    first = true;
+    status = arg_unasm(dbg, args, dbg->have_next_unasm && dbg->unasm_space == dbg->space,
+                       dbg->next_unasm, &addr, &count);
+    if (status != DBG_OK)
+        return status;
 
     while (count) {
         want = count < 32 ? (uint32_t)count : 32;
         status = dbg_disasm(dbg, addr, insns, want, &decoded);
         if (status != DBG_OK)
             return status;
-        for (index = 0; index < decoded; index++)
+        for (index = 0; index < decoded; index++) {
+            print_source_link(dbg, insns[index].addr, first);
             print_insn(dbg, &insns[index]);
+            first = false;
+        }
         if (decoded == 0)
             break;
         addr = insns[decoded - 1].addr + insns[decoded - 1].len;
@@ -286,6 +510,7 @@ static dbg_status cmd_unasm(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintp
     }
     dbg->next_unasm = addr;
     dbg->have_next_unasm = true;
+    dbg->unasm_space = dbg->space;
     return DBG_OK;
 }
 
@@ -302,31 +527,107 @@ static const char *bp_type_name(IN uint8_t type)
     return "access";
 }
 
+static const dbg_bp *bp_with_id(IN dbg_ctx *dbg, IN uint32_t id)
+{
+    int index;
+
+    for (index = 0; index < dbg_bp_count(dbg); index++)
+        if (dbg_bp_get(dbg, index)->id == id)
+            return dbg_bp_get(dbg, index);
+    return NULL;
+}
+
+static void cpu_note(IN uint16_t cpu, OUT char *buf, IN size_t cap)
+{
+    if (cpu == EM_CPU_ALL)
+        buf[0] = '\0';
+    else
+        snprintf(buf, cap, " (CPU %x only)", cpu);
+}
+
+static void space_note(IN const dbg_bp *bp, OUT char *buf, IN size_t cap)
+{
+    if (bp->space != DBG_SPACE_GUEST)
+        buf[0] = '\0';
+    else if (bp->eptp)
+        snprintf(buf, cap, " guest (eptp %llx)", (unsigned long long)bp->eptp);
+    else
+        snprintf(buf, cap, " guest");
+}
+
 static void print_bp_added(IN dbg_ctx *dbg, IN uint32_t id)
 {
     const dbg_bp *bp;
     char          addr_text[24];
-    int           index;
+    char          note[80];
+    size_t        len;
 
-    bp = NULL;
-    for (index = 0; index < dbg_bp_count(dbg) && !bp; index++)
-        if (dbg_bp_get(dbg, index)->id == id)
-            bp = dbg_bp_get(dbg, index);
+    bp = bp_with_id(dbg, id);
     if (!bp)
         return;
     hex64(addr_text, sizeof addr_text, bp->addr);
+    space_note(bp, note, sizeof note);
+    len = strlen(note);
+    cpu_note(bp->cpu, note + len, sizeof note - len);
     if (bp->type == EM_BP_EXEC)
-        dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u at %s [%s]\n", id, addr_text,
-                dbg_bp_where(dbg, id));
+        dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u at %s [%s]%s\n", id, addr_text,
+                dbg_bp_where(dbg, id), note);
     else
-        dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u at %s, %s %u byte(s) [%s]\n", id, addr_text,
-                bp_type_name(bp->type), bp->len, dbg_bp_where(dbg, id));
+        dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u at %s, %s %u byte(s) [%s]%s\n", id,
+                addr_text, bp_type_name(bp->type), bp->len, dbg_bp_where(dbg, id), note);
+}
+
+/* Checks if the breakpoint is for one core or for all of them */
+static dbg_status bp_cpu_from_args(IN dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint16_t *cpu)
+{
+    uint16_t only;
+    uint16_t arg_count;
+
+    *cpu = EM_CPU_ALL;
+    only = 0;
+    if (!args->cpus || args->cpus->all)
+        return DBG_OK;
+    arg_count = dbg_cpu_set_get_count(dbg, args->cpus, &only);
+    if (arg_count == dbg_cpu_count(dbg))
+        return DBG_OK;
+    if (arg_count != 1)
+        return cmd_fail(args, NULL, "a breakpoint stops one processor or all of them "
+                        "(~<n> or ~*)");
+    *cpu = only;
+    return DBG_OK;
+}
+
+/* Adds a bp to one core or all of them, if bp exists replace the core owner */
+static dbg_status add_bp(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uint8_t type,
+                         IN uint64_t addr, IN uint8_t len)
+{
+    bp_entry  *existing;
+    uint16_t   cpu;
+    uint32_t   id;
+    dbg_status status;
+
+    status = bp_cpu_from_args(dbg, args, &cpu);
+    if (status != DBG_OK)
+        return status;
+    existing = bp_find(dbg, addr, type);
+    if (existing && args->cpus) {
+        id = existing->pub.id;
+        status = dbg_bp_set_cpu(dbg, id, cpu);
+        if (status == DBG_OK && cpu == EM_CPU_ALL)
+            dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u now stops every processor\n", id);
+        else if (status == DBG_OK)
+            dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u now stops only CPU %x\n", id, cpu);
+        return status;
+    }
+    status = dbg_bp_add_cpu(dbg, type, addr, len, cpu, &id);
+    if (status == DBG_OK)
+        print_bp_added(dbg, id);
+    return status;
 }
 
 static dbg_status cmd_bp(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     uint64_t   addr;
-    uint32_t   id;
     dbg_status status;
 
     (void)arg;
@@ -337,10 +638,7 @@ static dbg_status cmd_bp(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_
         status = arg_end(args);
     if (status != DBG_OK)
         return status;
-    status = dbg_bp_add(dbg, EM_BP_EXEC, addr, 1, &id);
-    if (status == DBG_OK)
-        print_bp_added(dbg, id);
-    return status;
+    return add_bp(dbg, args, EM_BP_EXEC, addr, 1);
 }
 
 static dbg_status cmd_ba(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
@@ -348,7 +646,6 @@ static dbg_status cmd_ba(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_
     const char *size_at;
     uint64_t    size;
     uint64_t    addr;
-    uint32_t    id;
     uint8_t     type;
     dbg_status  status;
 
@@ -371,8 +668,10 @@ static dbg_status cmd_ba(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_
             return cmd_fail(args, NULL, "expected e, r, w or a");
     }
     args->cursor++;
+    /*
     if (*args->cursor != ' ' && *args->cursor != '\t')
         return cmd_fail(args, NULL, "expected a space after the access type");
+    */
     cmd_skip_ws(args);
     size_at = args->cursor;
     status = expr_eval(dbg, args, &size);
@@ -391,16 +690,16 @@ static dbg_status cmd_ba(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_
         return status;
     if (addr & (size - 1))
         return cmd_fail(args, NULL, "address must be aligned to the size");
-    status = dbg_bp_add(dbg, type, addr, (uint8_t)size, &id);
-    if (status == DBG_OK)
-        print_bp_added(dbg, id);
-    return status;
+    return add_bp(dbg, args, type, addr, (uint8_t)size);
 }
 
 static dbg_status cmd_bl(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     const dbg_bp *bp;
     char          addr_text[24];
+    char          note[80];
+    char          site[160];
+    size_t        len;
     dbg_status    status;
     int           index;
 
@@ -413,9 +712,14 @@ static dbg_status cmd_bl(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t ar
     for (index = 0; index < dbg_bp_count(dbg); index++) {
         bp = dbg_bp_get(dbg, index);
         hex64(addr_text, sizeof addr_text, bp->addr);
-        dbg_out(dbg, DBG_OUT_NORMAL, " %3u %c %s  %-6s %u  hits %-5u [%s]\n", bp->id,
+        space_note(bp, note, sizeof note);
+        len = strlen(note);
+        cpu_note(bp->cpu, note + len, sizeof note - len);
+        if (bp->space == DBG_SPACE_GUEST || !dbg_sym_format(dbg, bp->addr, site, sizeof site))
+            site[0] = '\0';
+        dbg_out(dbg, DBG_OUT_NORMAL, " %3u %c %s  %-6s %u  hits %-5u [%s]%s%s%s\n", bp->id,
                 bp->enabled ? 'e' : 'd', addr_text, bp_type_name(bp->type), bp->len, bp->hits,
-                dbg_bp_where(dbg, bp->id));
+                dbg_bp_where(dbg, bp->id), note, site[0] ? "  " : "", site);
     }
     return DBG_OK;
 }
@@ -505,6 +809,169 @@ static dbg_status cmd_pause(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintp
     return status;
 }
 
+static const char *cpu_state_name(IN dbg_ctx *dbg, IN uint16_t cpu)
+{
+    if (dbg_cpu_held(dbg, cpu))
+        return "held";
+    if (dbg_cpu_runs(dbg, cpu))
+        return "running";
+    return "stopped";
+}
+
+static dbg_status list_cpus(IN OUT dbg_ctx *dbg)
+{
+    em_x86_regs regs;
+    char        site[160];
+    char        mark;
+    uint16_t    cpu;
+    dbg_status  status;
+
+    for (cpu = 0; cpu < dbg_cpu_count(dbg); cpu++) {
+        mark = cpu == dbg_current_cpu(dbg) ? '.' : ' ';
+        if (!dbg_cpu_stopped(dbg, cpu)) {
+            dbg_out(dbg, DBG_OUT_NORMAL, "%c %2x  %-7s%s\n", mark, cpu, cpu_state_name(dbg, cpu),
+                    dbg_cpu_held(dbg, cpu) ? "  (not readable while others run)" : "");
+            continue;
+        }
+        status = dbg_cpu_regs(dbg, cpu, &regs);
+        if (status != DBG_OK)
+            return status;
+        if (!dbg_sym_format(dbg, regs.core.rip, site, sizeof site))
+            site[0] = '\0';
+        dbg_out(dbg, DBG_OUT_NORMAL, "%c %2x  %-7s  rip=%016" PRIx64 " %s\n", mark, cpu,
+                cpu_state_name(dbg, cpu), regs.core.rip, site);
+    }
+    return DBG_OK;
+}
+
+static dbg_status cpu_number(IN dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint16_t *cpu)
+{
+    const char   *number_at;
+    char         *number_end;
+    unsigned long number;
+
+    number_at = args->cursor;
+    number = strtoul(number_at, &number_end, 16);
+    if (number_end == number_at)
+        return cmd_fail(args, NULL, "expected a processor number");
+    if (number >= dbg_cpu_count(dbg) || number >= DBG_MAX_CPUS)
+        return cmd_fail(args, number_at, "no processor %lx (the target has %u)", number,
+                        dbg_cpu_count(dbg));
+    args->cursor = number_end;
+    *cpu = (uint16_t)number;
+    return DBG_OK;
+}
+
+static dbg_status all_but(IN dbg_ctx *dbg, IN OUT cmd_args *args, OUT dbg_cpu_set *set)
+{
+    uint16_t   skipped;
+    uint16_t   cpu;
+    dbg_status status;
+
+    skipped = dbg_current_cpu(dbg);
+    if (isxdigit((unsigned char)*args->cursor)) {
+        status = cpu_number(dbg, args, &skipped);
+        if (status != DBG_OK)
+            return status;
+    }
+    dbg_cpu_set_none(set);
+    for (cpu = 0; cpu < dbg_cpu_count(dbg) && cpu < DBG_MAX_CPUS; cpu++)
+        if (cpu != skipped)
+            dbg_cpu_set_add(set, cpu);
+    if (dbg_cpu_count(dbg) < 2)
+        return cmd_fail(args, NULL, "the target has no other processor");
+    return DBG_OK;
+}
+
+/* Marks cmd_args->cpus bits for every cpu in the argument */
+static dbg_status cpu_list(IN dbg_ctx *dbg, IN OUT cmd_args *args, OUT dbg_cpu_set *set,
+                           OUT bool *single)
+{
+    uint16_t   first;
+    uint16_t   last;
+    uint16_t   cpu;
+    dbg_status status;
+
+    dbg_cpu_set_none(set);
+    *single = true;
+    for (;;) {
+        status = cpu_number(dbg, args, &first);
+        if (status != DBG_OK)
+            return status;
+        last = first;
+        if (*args->cursor == '-') {
+            args->cursor++;
+            *single = false;
+            status = cpu_number(dbg, args, &last);
+            if (status != DBG_OK)
+                return status;
+            if (last < first)
+                return cmd_fail(args, NULL, "a range goes from the lower processor up");
+        }
+        for (cpu = first; cpu <= last; cpu++)
+            dbg_cpu_set_add(set, cpu);
+        if (*args->cursor != ',')
+            return DBG_OK;
+        args->cursor++;
+        *single = false;
+    }
+}
+
+static dbg_status switch_cpu(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN const dbg_cpu_set *set)
+{
+    uint16_t   cpu;
+    dbg_status status;
+
+    cpu = 0;
+    args->cursor++;
+    status = arg_end(args);
+    if (status != DBG_OK)
+        return status;
+    dbg_cpu_set_get_count(dbg, set, &cpu);
+    if (!dbg_cpu_stopped(dbg, cpu))
+        return cmd_fail(args, NULL, "CPU %x is %s (use pause)", cpu, cpu_unreadable(dbg, cpu));
+    status = dbg_set_cpu(dbg, cpu);
+    if (status == DBG_OK)
+        print_location(dbg);
+    return status;
+}
+
+static dbg_status cmd_cpu(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    dbg_cpu_set set;
+    dbg_status  status;
+    bool        single;
+
+    (void)arg;
+    if (args->cpus)
+        return cmd_fail(args, NULL, "~ cannot follow another ~");
+    if (cmd_at_end(args))
+        return list_cpus(dbg);
+    single = false;
+    if (*args->cursor == '*') {
+        args->cursor++;
+        dbg_cpu_set_all(&set);
+        status = DBG_OK;
+    } else if (*args->cursor == '!') {
+        args->cursor++;
+        status = all_but(dbg, args, &set);
+    } else {
+        status = cpu_list(dbg, args, &set, &single);
+    }
+    if (status != DBG_OK)
+        return status;
+    if (single && (*args->cursor == 's' || *args->cursor == 'S') &&
+        (!args->cursor[1] || args->cursor[1] == ' ' || args->cursor[1] == '\t'))
+        return switch_cpu(dbg, args, &set);
+    if (*args->cursor != ' ' && *args->cursor != '\t')
+        return cmd_fail(args, NULL, "expected a space and a command after the processors");
+    cmd_skip_ws(args);
+    if (cmd_at_end(args))
+        return cmd_fail(args, NULL, "expected a command after the processors");
+    args->reported = true;
+    return exec_command(dbg, args->line, args->cursor, &set);
+}
+
 static void print_regs(IN dbg_ctx *dbg)
 {
     const em_x86_regs *regs;
@@ -537,6 +1004,56 @@ static void print_regs(IN dbg_ctx *dbg)
                 regs->seg.cs.selector, regs->seg.ss.selector, regs->seg.ds.selector,
                 regs->seg.es.selector, regs->seg.fs.selector, regs->seg.gs.selector,
                 (uint32_t)flags);
+    if (dbg->space != DBG_SPACE_GUEST)
+        return;
+    dbg_out(dbg, DBG_OUT_NORMAL,
+            "cr0=%016" PRIx64 " cr3=%016" PRIx64 " cr4=%016" PRIx64 " efer=%" PRIx64 "\n",
+            regs->ctrl.cr0, regs->ctrl.cr3, regs->ctrl.cr4, regs->ctrl.efer);
+    if (!dbg->guest.gprs_valid)
+        dbg_out(dbg, DBG_OUT_NORMAL,
+                "the target did not report the guest's general registers: only rip, rsp and "
+                "rflags are known\n");
+}
+
+static void print_frame_regs(IN dbg_ctx *dbg, IN bool header)
+{
+    const dbg_frame_reg *reg;
+    dbg_frame_regs       frame_regs;
+    char                 site[160];
+    uint32_t             index;
+    uint32_t             column;
+    bool                 entry_line;
+
+    if (dbg_get_frame_regs(dbg, &frame_regs) != DBG_OK)
+        return;
+    if (header) {
+        if (!dbg_sym_format(dbg, frame_regs.pc, site, sizeof site))
+            snprintf(site, sizeof site, "0x%016" PRIx64, frame_regs.pc);
+        dbg_out(dbg, DBG_OUT_NORMAL, "frame %02x %s (registers recovered by the unwinder)\n",
+                frame_regs.number, site);
+    }
+    dbg_out(dbg, DBG_OUT_NORMAL, "rip=%016" PRIx64, frame_regs.pc);
+    column = 1;
+    for (index = 0; index < frame_regs.count; index++) {
+        reg = &frame_regs.regs[index];
+        if (reg->at_entry)
+            continue;
+        dbg_out(dbg, DBG_OUT_NORMAL, "%s%3s=%016" PRIx64, column % 3 ? " " : "\n", reg->name,
+                reg->value);
+        column++;
+    }
+    dbg_out(dbg, DBG_OUT_NORMAL, "\n");
+    entry_line = false;
+    for (index = 0; index < frame_regs.count; index++) {
+        reg = &frame_regs.regs[index];
+        if (!reg->at_entry)
+            continue;
+        dbg_out(dbg, DBG_OUT_NORMAL, "%s %s=%016" PRIx64, entry_line ? "" : "at entry:",
+                reg->name, reg->value);
+        entry_line = true;
+    }
+    if (entry_line)
+        dbg_out(dbg, DBG_OUT_NORMAL, "\n");
 }
 
 static dbg_status cmd_reg(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
@@ -548,8 +1065,17 @@ static dbg_status cmd_reg(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr
     dbg_status     status;
 
     (void)arg;
-    if (cmd_at_end(args)) {
+    if (dbg->space == DBG_SPACE_GUEST) {
+        if (!cmd_at_end(args))
+            return cmd_fail(args, NULL, "the guest's registers cannot be changed");
         print_regs(dbg);
+        return DBG_OK;
+    }
+    if (cmd_at_end(args)) {
+        if (dbg_get_frame(dbg))
+            print_frame_regs(dbg, true);
+        else
+            print_regs(dbg);
         return DBG_OK;
     }
     if (*args->cursor == '@')
@@ -665,10 +1191,10 @@ static dbg_status cmd_dump(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintpt
         status = arg_end(args);
         if (status != DBG_OK)
             return status;
-    } else if (dbg->have_next_dump) {
+    } else if (dbg->have_next_dump && dbg->dump_space == dbg->space) {
         addr = dbg->next_dump;
-    } else if ((regs = dbg_regs(dbg)) != NULL) {
-        addr = regs->core.rip;
+    } else if ((regs = space_regs(dbg)) != NULL && (regs->valid & EM_RB_BIT(EM_RB_X86_CORE))) {
+        addr = space_pc(dbg);
     } else {
         return cmd_fail(args, NULL, "expected an address");
     }
@@ -691,6 +1217,7 @@ static dbg_status cmd_dump(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintpt
     free(buf);
     dbg->next_dump = addr + bytes;
     dbg->have_next_dump = true;
+    dbg->dump_space = dbg->space;
     return status;
 }
 
@@ -743,35 +1270,526 @@ static dbg_status cmd_eval(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintpt
     return DBG_OK;
 }
 
-static dbg_status cmd_vtop(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+#define IDT_CR0_PE    (1ull << 0)
+#define IDT_EFER_LMA  (1ull << 10)
+
+static uint16_t idt_u16(IN const uint8_t *at)
 {
-    char       va_text[24];
-    char       pa_text[24];
-    uint64_t   va;
-    uint64_t   pa;
-    uint32_t   flags;
-    dbg_status status;
+    return (uint16_t)(at[0] | at[1] << 8);
+}
+
+static const char *idt_gate_type(IN uint8_t type, IN bool long_mode)
+{
+    if (long_mode)
+        return type == 0xE ? "int" : type == 0xF ? "trap" : "bad";
+    switch (type) {
+        case 0x5: return "task";
+        case 0x6: return "int16";
+        case 0x7: return "trap16";
+        case 0xE: return "int32";
+        case 0xF: return "trap32";
+    }
+    return "bad";
+}
+
+/* Architectural exceptions; real mode shares only 0-7 (8 and up are BIOS/IRQ vectors). */
+static const char *idt_exception(IN uint32_t vector, IN bool real_mode)
+{
+    static const char *const names[32] = {
+        "#DE", "#DB", "NMI", "#BP", "#OF", "#BR", "#UD", "#NM",
+        "#DF", "CSO", "#TS", "#NP", "#SS", "#GP", "#PF", "",
+        "#MF", "#AC", "#MC", "#XM", "#VE", "#CP", "",    "",
+        "",    "",    "",    "",    "#HV", "#VC", "#SX", "",
+    };
+
+    if (vector >= (real_mode ? 8u : 32u))
+        return "";
+    return names[vector];
+}
+
+/* One row: the columns so far in line, then the handler and its symbol, as one output line. */
+static void idt_row(IN dbg_ctx *dbg, IN const char *line, IN uint64_t handler)
+{
+    char addr_text[24];
+    char symbol[192];
+
+    hex64(addr_text, sizeof addr_text, handler);
+    if (!dbg_sym_format(dbg, handler, symbol, sizeof symbol))
+        symbol[0] = '\0';
+    dbg_out(dbg, DBG_OUT_NORMAL, "%s%-17s  %s\n", line, addr_text, symbol);
+}
+
+/*
+ * !idt [vector]: the interrupt table in the format the cpu uses now, chosen from CR0.PE and
+ * EFER.LMA (so 32-bit code under long mode still gets 16-byte gates): the real-mode IVT of
+ * seg:off pairs, 8-byte protected-mode gates, or 16-byte long-mode gates. Handlers are named
+ * when their module's symbols are loaded; protected-mode handlers assume a flat code segment.
+ */
+static dbg_status cmd_idt(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    const em_x86_regs *regs;
+    const uint8_t     *gate;
+    uint8_t            table[256 * 16];
+    char               base_text[24];
+    char               line[96];
+    uint64_t           vector;
+    uint64_t           base;
+    uint64_t           handler;
+    uint32_t           entry_size;
+    uint32_t           count;
+    uint32_t           first;
+    uint32_t           last;
+    uint32_t           done;
+    uint32_t           index;
+    uint16_t           selector;
+    uint8_t            attr;
+    uint8_t            type;
+    bool               one;
+    bool               real_mode;
+    bool               long_mode;
+    dbg_status         status;
 
     (void)arg;
+    one = !cmd_at_end(args);
+    vector = 0;
+    if (one) {
+        status = expr_eval(dbg, args, &vector);
+        if (status == DBG_OK)
+            status = arg_end(args);
+        if (status != DBG_OK)
+            return status;
+        if (vector > 0xff)
+            return cmd_fail(args, NULL, "vectors are 0-ff");
+    }
+    regs = dbg_regs(dbg);
+    if (!regs || (regs->valid & (EM_RB_BIT(EM_RB_X86_SEG) | EM_RB_BIT(EM_RB_X86_CTRL))) !=
+                 (EM_RB_BIT(EM_RB_X86_SEG) | EM_RB_BIT(EM_RB_X86_CTRL))) {
+        status = dbg_fetch_regs(dbg, EM_RB_BIT(EM_RB_X86_SEG) | EM_RB_BIT(EM_RB_X86_CTRL));
+        if (status != DBG_OK)
+            return status;
+        regs = &dbg->regs;
+    }
+
+    real_mode = !(regs->ctrl.cr0 & IDT_CR0_PE);
+    long_mode = !real_mode && (regs->ctrl.efer & IDT_EFER_LMA);
+    entry_size = real_mode ? 4 : long_mode ? 16 : 8;
+    base = regs->seg.idtr.base;
+    count = ((uint32_t)regs->seg.idtr.limit + 1) / entry_size;
+    if (count > 256)
+        count = 256;
+    hex64(base_text, sizeof base_text, base);
+    dbg_out(dbg, DBG_OUT_NORMAL, "%s  base %s  limit %04x  %u vectors\n",
+            real_mode ? "real-mode IVT" : long_mode ? "long-mode IDT" : "protected-mode IDT",
+            base_text, regs->seg.idtr.limit, count);
+    if (one && vector >= count) {
+        dbg_out(dbg, DBG_OUT_NORMAL, "vector %02x is past the limit\n", (unsigned)vector);
+        return DBG_OK;
+    }
+    if (!count)
+        return DBG_OK;
+    first = one ? (uint32_t)vector : 0;
+    last = one ? (uint32_t)vector : count - 1;
+
+    done = 0;
+    status = dbg_read_mem(dbg, EM_SPACE_VIRT, base + (uint64_t)first * entry_size, table,
+                          (last - first + 1) * entry_size, &done);
+    if (status != DBG_OK && status != DBG_E_FAULT)
+        return status;
+
+    /* Each row is built whole: every dbg_out call is its own output line. */
+    if (real_mode)
+        dbg_out(dbg, DBG_OUT_NORMAL, "%-4s%-6s%-11s%-19s%s\n",
+                "vec", "exc", "seg:off", "handler", "symbol");
+    else if (long_mode)
+        dbg_out(dbg, DBG_OUT_NORMAL, "%-4s%-6s%-8s%-6s%-5s%-5s%-19s%s\n",
+                "vec", "exc", "type", "sel", "dpl", "ist", "handler", "symbol");
+    else
+        dbg_out(dbg, DBG_OUT_NORMAL, "%-4s%-6s%-8s%-6s%-5s%-19s%s\n",
+                "vec", "exc", "type", "sel", "dpl", "handler", "symbol");
+    for (index = first; index <= last; index++) {
+        if ((index - first + 1) * entry_size > done) {
+            dbg_out(dbg, DBG_OUT_ERROR, "%02x  cannot read the table from here on\n", index);
+            break;
+        }
+        gate = table + (index - first) * entry_size;
+        if (real_mode) {
+            selector = idt_u16(gate + 2);
+            if (!one && !selector && !idt_u16(gate))
+                continue;
+            snprintf(line, sizeof line, "%02x  %-4s  %04x:%04x  ", index,
+                     idt_exception(index, true), selector, idt_u16(gate));
+            idt_row(dbg, line, (uint64_t)selector * 16 + idt_u16(gate));
+            continue;
+        }
+
+        selector = idt_u16(gate + 2);
+        attr = gate[5];
+        type = attr & 0xF;
+        if (!(attr & 0x80)) {
+            if (one)
+                dbg_out(dbg, DBG_OUT_NORMAL, "%02x  %-4s  not present\n", index,
+                        idt_exception(index, false));
+            continue;
+        }
+        if (long_mode)
+            snprintf(line, sizeof line, "%02x  %-4s  %-6s  %04x  %-3u  %-3u  ", index,
+                     idt_exception(index, false), idt_gate_type(type, true), selector,
+                     (attr >> 5) & 3, gate[4] & 7);
+        else
+            snprintf(line, sizeof line, "%02x  %-4s  %-6s  %04x  %-3u  ", index,
+                     idt_exception(index, false), idt_gate_type(type, false), selector,
+                     (attr >> 5) & 3);
+        if (!long_mode && type == 0x5) {
+            dbg_out(dbg, DBG_OUT_NORMAL, "%s(task gate: the TSS is selector %04x)\n", line,
+                    selector);
+            continue;
+        }
+        handler = idt_u16(gate);
+        if (long_mode || type == 0xE || type == 0xF)
+            handler |= (uint32_t)idt_u16(gate + 6) << 16;
+        if (long_mode)
+            handler |= (uint64_t)(gate[8] | gate[9] << 8 | gate[10] << 16 |
+                                  (uint32_t)gate[11] << 24) << 32;
+        idt_row(dbg, line, handler);
+    }
+    return DBG_OK;
+}
+
+static const char *page_size_name(IN uint64_t page_size)
+{
+    switch (page_size) {
+        case 0x1000ull:
+            return "4K";
+        case 0x200000ull:
+            return "2M";
+        case 0x400000ull:
+            return "4M";
+        case 0x40000000ull:
+            return "1G";
+    }
+    return "?";
+}
+
+static void pte_bits(OUT char *buf, IN size_t cap, IN const xlate_entry *entry,
+                     IN xlate_mode mode, IN bool leaf, IN bool large)
+{
+    uint64_t value;
+
+    value = entry->value;
+    if (!(value & 1)) {
+        snprintf(buf, cap, "not present");
+        return;
+    }
+    if (mode == XLATE_MODE_PAE && entry->level == XLATE_LEVEL_PDPT) {
+        snprintf(buf, cap, "P");
+        return;
+    }
+    snprintf(buf, cap, "P %s %s%s%s%s%s%s", (value & 2) ? "RW" : "RO", (value & 4) ? "U" : "K",
+             (value & 0x20) ? " A" : "", leaf && (value & 0x40) ? " D" : "",
+             leaf && (value & 0x100) ? " G" : "", large ? " PS" : "",
+             entry->size == 8 && (value & (1ull << 63)) ? " NX" : "");
+}
+
+static void ept_perms_text(OUT char *buf, IN size_t cap, IN uint32_t perms, IN bool mbec)
+{
+    snprintf(buf, cap, "%c%c%c%s", (perms & XLATE_EPT_R) ? 'R' : '-',
+             (perms & XLATE_EPT_W) ? 'W' : '-', (perms & XLATE_EPT_X) ? 'X' : '-',
+             mbec ? ((perms & XLATE_EPT_UX) ? "u" : "-") : "");
+}
+
+static void ept_entry_bits(OUT char *buf, IN size_t cap, IN uint64_t value, IN bool leaf,
+                           IN bool mbec)
+{
+    char     perms_text[8];
+    uint32_t perms;
+
+    perms = 0;
+    if (value & 1)
+        perms |= XLATE_EPT_R;
+    if (value & 2)
+        perms |= XLATE_EPT_W;
+    if (value & 4)
+        perms |= XLATE_EPT_X;
+    if (value & (1ull << 10))
+        perms |= XLATE_EPT_UX;
+    ept_perms_text(perms_text, sizeof perms_text, perms, mbec);
+    if (!leaf) {
+        snprintf(buf, cap, "%s%s", perms_text, (value & 0x100) ? " A" : "");
+        return;
+    }
+    snprintf(buf, cap, "%s %s%s%s%s", perms_text, xlate_memtype_name((uint8_t)((value >> 3) & 7)),
+             (value & 0x40) ? " IPAT" : "", (value & 0x100) ? " A" : "",
+             (value & 0x200) ? " D" : "");
+}
+
+static void print_eptp(IN dbg_ctx *dbg, IN const char *prefix, IN uint64_t eptp)
+{
+    char eptp_text[24];
+
+    hex64(eptp_text, sizeof eptp_text, eptp);
+    dbg_out(dbg, DBG_OUT_NORMAL, "%septp %s  %u-level %s%s\n", prefix, eptp_text,
+            xlate_ept_levels(eptp), xlate_memtype_name((uint8_t)(eptp & 7)),
+            (eptp & 0x40) ? " A/D" : "");
+}
+
+static void print_ept_walk(IN dbg_ctx *dbg, IN const char *indent, IN const xlate_ept_walk *walk,
+                           IN bool mbec)
+{
+    const xlate_entry *entry;
+    char               addr_text[24];
+    char               value_text[24];
+    char               bits[48];
+    uint32_t           index;
+    bool               leaf;
+
+    for (index = 0; index < walk->entry_count; index++) {
+        entry = &walk->entries[index];
+        leaf = index + 1 == walk->entry_count && walk->fault == XLATE_FAULT_NONE;
+        hex64(addr_text, sizeof addr_text, entry->entry_addr);
+        hex64(value_text, sizeof value_text, entry->value);
+        if (walk->fault == XLATE_FAULT_READ && index + 1 == walk->entry_count) {
+            dbg_out(dbg, DBG_OUT_NORMAL, "%sEPT %-5s[%03x] @ %s  cannot be read\n", indent,
+                    xlate_level_name(entry->level), entry->index, addr_text);
+            continue;
+        }
+        ept_entry_bits(bits, sizeof bits, entry->value, leaf, mbec);
+        dbg_out(dbg, DBG_OUT_NORMAL, "%sEPT %-5s[%03x] @ %s = %s  %s%s%s\n", indent,
+                xlate_level_name(entry->level), entry->index, addr_text, value_text, bits,
+                leaf && walk->page_size > 0x1000 ? " " : "",
+                leaf && walk->page_size > 0x1000 ? page_size_name(walk->page_size) : "");
+    }
+}
+
+static void print_ept_result(IN dbg_ctx *dbg, IN const char *indent, IN const xlate_ept_walk *walk,
+                             IN bool mbec)
+{
+    char gpa_text[24];
+    char hpa_text[24];
+    char perms_text[8];
+
+    hex64(gpa_text, sizeof gpa_text, walk->gpa);
+    if (walk->fault != XLATE_FAULT_NONE) {
+        dbg_out(dbg, DBG_OUT_NORMAL, "%s=> gpa %s: %s\n", indent, gpa_text,
+                xlate_fault_name(walk->fault));
+        return;
+    }
+    hex64(hpa_text, sizeof hpa_text, walk->hpa);
+    ept_perms_text(perms_text, sizeof perms_text, walk->perms, mbec);
+    dbg_out(dbg, DBG_OUT_NORMAL, "%s=> gpa %s -> phys %s  %s %s %s\n", indent, gpa_text, hpa_text,
+            perms_text, xlate_memtype_name(walk->memtype), page_size_name(walk->page_size));
+}
+
+static void print_walk(IN dbg_ctx *dbg, IN const xlate_walk *walk, IN bool mbec)
+{
+    const xlate_entry *entry;
+    char               addr_text[24];
+    char               hpa_text[24];
+    char               value_text[24];
+    char               va_text[24];
+    char               perms_text[8];
+    char               bits[64];
+    uint32_t           index;
+    bool               last;
+    bool               leaf;
+
+    for (index = 0; index < walk->entry_count; index++) {
+        entry = &walk->entries[index];
+        last = index + 1 == walk->entry_count;
+        leaf = last && walk->fault == XLATE_FAULT_NONE;
+        hex64(addr_text, sizeof addr_text, entry->entry_addr);
+        hex64(value_text, sizeof value_text, entry->value);
+        if (last && walk->fault_index == index && walk->fault != XLATE_FAULT_NONE &&
+            walk->fault != XLATE_FAULT_NOT_PRESENT) {
+            dbg_out(dbg, DBG_OUT_NORMAL, "%-5s[%03x] @ %s%s  cannot be read: %s\n",
+                    xlate_level_name(entry->level), entry->index, walk->ept_used ? "gpa " : "",
+                    addr_text, xlate_fault_name(walk->fault));
+            if (walk->ept_used)
+                print_ept_walk(dbg, "    ", &walk->entry_ept[index], mbec);
+            return;
+        }
+        pte_bits(bits, sizeof bits, entry, walk->mode, leaf, leaf && walk->page_size > 0x1000);
+        if (!walk->ept_used) {
+            dbg_out(dbg, DBG_OUT_NORMAL, "%-5s[%03x] @ %s = %s  %s\n",
+                    xlate_level_name(entry->level), entry->index, addr_text, value_text, bits);
+            continue;
+        }
+        if (walk->entry_hpa[index] == UINT64_MAX) {
+            dbg_out(dbg, DBG_OUT_NORMAL, "%-5s[%03x] from the VMCS = %s  %s\n",
+                    xlate_level_name(entry->level), entry->index, value_text, bits);
+            continue;
+        }
+        hex64(hpa_text, sizeof hpa_text, walk->entry_hpa[index]);
+        ept_perms_text(perms_text, sizeof perms_text, walk->entry_ept[index].perms, mbec);
+        dbg_out(dbg, DBG_OUT_NORMAL, "%-5s[%03x] @ gpa %s = %s  %s\n",
+                xlate_level_name(entry->level), entry->index, addr_text, value_text, bits);
+        dbg_out(dbg, DBG_OUT_NORMAL, "            ept -> phys %s  %s %s\n", hpa_text, perms_text,
+                xlate_memtype_name(walk->entry_ept[index].memtype));
+    }
+
+    hex64(va_text, sizeof va_text, walk->va);
+    if (walk->fault == XLATE_FAULT_NOT_PRESENT) {
+        dbg_out(dbg, DBG_OUT_NORMAL, "=> %s: %s at the %s\n", va_text,
+                walk->ept_used ? "guest page fault, not present" : "not present",
+                xlate_level_name(walk->entries[walk->fault_index].level));
+        return;
+    }
+    if (walk->fault != XLATE_FAULT_NONE) {
+        hex64(addr_text, sizeof addr_text, walk->phys);
+        dbg_out(dbg, DBG_OUT_NORMAL, "=> %s -> gpa %s: %s\n", va_text, addr_text,
+                xlate_fault_name(walk->fault));
+        print_ept_walk(dbg, "    ", &walk->final_ept, mbec);
+        return;
+    }
+    hex64(hpa_text, sizeof hpa_text, walk->pa);
+    if (!walk->ept_used) {
+        dbg_out(dbg, DBG_OUT_NORMAL, "=> phys %s  %s %s%s %s\n", hpa_text,
+                (walk->flags & EM_XLATE_WRITABLE) ? "rw" : "ro",
+                (walk->flags & EM_XLATE_USER) ? "user" : "kernel",
+                (walk->flags & EM_XLATE_NX) ? " nx" : "", page_size_name(walk->page_size));
+        return;
+    }
+    hex64(addr_text, sizeof addr_text, walk->phys);
+    ept_perms_text(perms_text, sizeof perms_text, walk->final_ept.perms, mbec);
+    dbg_out(dbg, DBG_OUT_NORMAL, "=> gpa %s -> phys %s  %s %s%s %s, ept %s %s %s\n", addr_text,
+            hpa_text, (walk->flags & EM_XLATE_WRITABLE) ? "rw" : "ro",
+            (walk->flags & EM_XLATE_USER) ? "user" : "kernel",
+            (walk->flags & EM_XLATE_NX) ? " nx" : "", page_size_name(walk->page_size), perms_text,
+            xlate_memtype_name(walk->final_ept.memtype), page_size_name(walk->final_ept.page_size));
+}
+
+static dbg_status current_vmx(IN OUT dbg_ctx *dbg, OUT em_x86_vmx *vmx, IN uint32_t need_valid)
+{
+    dbg_status status;
+
+    status = dbg_vmx_state(dbg, vmx);
+    if (status == DBG_E_UNSUPPORTED)
+        return DBG_E_NO_VMX_STATE;
+    if (status != DBG_OK)
+        return status;
+    if ((vmx->valid & need_valid) != need_valid)
+        return DBG_E_NO_VMCS_FIELDS;
+    if (!(vmx->flags & EM_VMX_F_ON))
+        return DBG_E_VMX_OFF;
+    if (!(vmx->flags & EM_VMX_F_VMCS))
+        return DBG_E_NO_VMCS;
+    return DBG_OK;
+}
+
+static dbg_status host_paging(IN OUT dbg_ctx *dbg, OUT xlate_paging *paging)
+{
+    em_x86_regs regs;
+    em_x86_vmx  vmx;
+    uint64_t    efer;
+    dbg_status  status;
+
+    if (dbg_vmx_state(dbg, &vmx) == DBG_OK && (vmx.flags & EM_VMX_F_NON_ROOT) &&
+        (vmx.valid & EM_VMX_V_HOST)) {
+        efer = vmx.host_efer;
+        if ((vmx.valid & EM_VMX_V_CTLS) && (vmx.exit_ctls & EM_VMX_EXIT_HOST_64))
+            efer |= 1ull << 10;
+        xlate_paging_from_regs(vmx.host_cr0, vmx.host_cr3, vmx.host_cr4, efer, paging);
+        return DBG_OK;
+    }
+    status = dbg_cpu_regs(dbg, dbg->cpu, &regs);
+    if (status != DBG_OK)
+        return status;
+    if (!(regs.valid & EM_RB_BIT(EM_RB_X86_CTRL)))
+        return DBG_E_UNSUPPORTED;
+    xlate_paging_from_regs(regs.ctrl.cr0, regs.ctrl.cr3, regs.ctrl.cr4, regs.ctrl.efer, paging);
+    return DBG_OK;
+}
+
+static dbg_status cmd_pte(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    xlate_paging paging;
+    xlate_ept    ept;
+    xlate_walk  *walk;
+    uint64_t     va;
+    char         cr3_text[24];
+    bool         use_ept;
+    bool         guest;
+    dbg_status   status;
+
     status = expr_eval(dbg, args, &va);
     if (status == DBG_OK)
         status = arg_end(args);
     if (status != DBG_OK)
         return status;
-    status = dbg_translate(dbg, va, &pa, &flags);
-    if (status == DBG_E_FAULT) {
-        hex64(va_text, sizeof va_text, va);
-        dbg_out(dbg, DBG_OUT_NORMAL, "%s is not mapped\n", va_text);
-        return DBG_OK;
+    (void)arg;
+    use_ept = false;
+    memset(&ept, 0, sizeof ept);
+    guest = dbg->space == DBG_SPACE_GUEST;
+    if (guest) {
+        status = guest_prepare(dbg);
+        if (status != DBG_OK)
+            return status;
+        paging = dbg->guest.paging;
+        use_ept = dbg->guest.use_ept;
+        ept = dbg->guest.ept;
+    } else {
+        status = host_paging(dbg, &paging);
+        if (status == DBG_E_UNSUPPORTED)
+            return cmd_fail(args, NULL, "the target does not report the control registers");
+        if (status != DBG_OK)
+            return status;
     }
+
+    walk = malloc(sizeof *walk);
+    if (!walk)
+        return DBG_E_NOMEM;
+    hex64(cr3_text, sizeof cr3_text, paging.cr3);
+    if (paging.mode == XLATE_MODE_OFF)
+        dbg_out(dbg, DBG_OUT_NORMAL, "%spaging off", guest ? "guest " : "");
+    else
+        dbg_out(dbg, DBG_OUT_NORMAL, "%scr3 %s  %s", guest ? "guest " : "", cr3_text,
+                xlate_mode_name(paging.mode));
+    if (use_ept)
+        print_eptp(dbg, "   ", ept.eptp);
+    else
+        dbg_out(dbg, DBG_OUT_NORMAL, "%s\n", guest ? "   EPT off" : "");
+    status = xlate_walk_va(host_phys_read, dbg, &paging, use_ept ? &ept : NULL, va, walk);
+    if (status == DBG_OK || status == DBG_E_FAULT) {
+        print_walk(dbg, walk, ept.mbec);
+        status = DBG_OK;
+    }
+    free(walk);
+    return status;
+}
+
+static dbg_status cmd_ept(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    xlate_ept_walk walk;
+    xlate_ept      ept;
+    em_x86_vmx     vmx;
+    uint64_t       gpa;
+    dbg_status     status;
+
+    (void)arg;
+    memset(&ept, 0, sizeof ept);
+    status = expr_eval(dbg, args, &gpa);
     if (status != DBG_OK)
         return status;
-    hex64(va_text, sizeof va_text, va);
-    hex64(pa_text, sizeof pa_text, pa);
-    dbg_out(dbg, DBG_OUT_NORMAL, "%s -> phys %s  %s %s%s%s\n", va_text, pa_text,
-            flags & EM_XLATE_WRITABLE ? "rw" : "ro", flags & EM_XLATE_USER ? "user" : "kernel",
-            flags & EM_XLATE_NX ? " nx" : "",
-            flags & EM_XLATE_HUGE ? " 1G" : flags & EM_XLATE_LARGE ? " large" : "");
+    if (!cmd_at_end(args)) {
+        status = expr_eval(dbg, args, &ept.eptp);
+        if (status == DBG_OK)
+            status = arg_end(args);
+        if (status != DBG_OK)
+            return status;
+    } else {
+        status = current_vmx(dbg, &vmx, EM_VMX_V_STATE | EM_VMX_V_CTLS);
+        if (status != DBG_OK)
+            return status;
+        if (!(vmx.flags & EM_VMX_F_EPT))
+            return cmd_fail(args, NULL, "EPT is not enabled in cpu %u's current VMCS", dbg->cpu);
+        ept.eptp = vmx.eptp;
+        ept.mbec = (vmx.proc_ctls2 & EM_VMX_PROC2_MBEC) != 0;
+    }
+    print_eptp(dbg, "", ept.eptp);
+    status = xlate_ept_walk_gpa(host_phys_read, dbg, &ept, gpa, &walk);
+    if (status != DBG_OK && status != DBG_E_FAULT)
+        return status;
+    print_ept_walk(dbg, "", &walk, ept.mbec);
+    print_ept_result(dbg, "", &walk, ept.mbec);
     return DBG_OK;
 }
 
@@ -821,7 +1839,7 @@ static dbg_status cmd_monitor(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uin
     return dbg_monitor(dbg, args->cursor);
 }
 
-static dbg_status cmd_lds(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+static dbg_status cmd_load_syms(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     char        path[512];
     const char *path_at;
@@ -857,9 +1875,70 @@ static dbg_status cmd_lds(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr
         return status;
     if (end < base)
         return cmd_fail(args, end_at, "end address is below the start address");
-    if (dbg_get_state(dbg) != DBG_STATE_STOPPED)
+    if (!dbg_cpu_stopped(dbg, dbg_current_cpu(dbg)))
         return cmd_fail(args, path_at, "scanning needs a stopped target");
     return dbg_sym_scan(dbg, path, base, end);
+}
+
+static bool same_name(IN const char *left, IN const char *right)
+{
+    while (*left && tolower((unsigned char)*left) == tolower((unsigned char)*right)) {
+        left++;
+        right++;
+    }
+    return *left == '\0' && *right == '\0';
+}
+
+/* unload <module|addr|*>: a name as lm shows it, an address inside the module, or all. */
+static dbg_status cmd_unload(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    const dbg_module *module;
+    const char       *arg_at;
+    char              word[256];
+    uint64_t          addr;
+    dbg_status        status;
+    int               index;
+    int               found;
+
+    (void)arg;
+    cmd_skip_ws(args);
+    arg_at = args->cursor;
+    if (!arg_word(args, word, sizeof word))
+        return cmd_fail(args, NULL, "expected a module name, an address in it, or *");
+    if (cmd_at_end(args)) {
+        if (!strcmp(word, "*")) {
+            if (!dbg_module_count(dbg))
+                dbg_out(dbg, DBG_OUT_NORMAL, "no symbols loaded\n");
+            while (dbg_module_count(dbg))
+                dbg_sym_unload(dbg, dbg_module_count(dbg) - 1);
+            return DBG_OK;
+        }
+        found = -1;
+        for (index = 0; index < dbg_module_count(dbg); index++) {
+            if (!same_name(dbg_module_get(dbg, index)->name, word))
+                continue;
+            if (found >= 0)
+                return cmd_fail(args, arg_at, "%s is loaded more than once; give an address in it",
+                                word);
+            found = index;
+        }
+        if (found >= 0)
+            return dbg_sym_unload(dbg, found);
+    }
+
+    /* Not a module name: an address (expression) inside one. */
+    args->cursor = arg_at;
+    status = expr_eval(dbg, args, &addr);
+    if (status == DBG_OK)
+        status = arg_end(args);
+    if (status != DBG_OK)
+        return status;
+    for (index = 0; index < dbg_module_count(dbg); index++) {
+        module = dbg_module_get(dbg, index);
+        if (addr >= module->base && addr < module->end)
+            return dbg_sym_unload(dbg, index);
+    }
+    return cmd_fail(args, arg_at, "no loaded module at %" PRIx64 " (see lm)", addr);
 }
 
 static dbg_status cmd_lm(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
@@ -875,7 +1954,7 @@ static dbg_status cmd_lm(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t ar
     if (status != DBG_OK)
         return status;
     if (!dbg_module_count(dbg))
-        dbg_out(dbg, DBG_OUT_NORMAL, "no symbols loaded (use lds)\n");
+        dbg_out(dbg, DBG_OUT_NORMAL, "no symbols loaded (use load)\n");
     for (index = 0; index < dbg_module_count(dbg); index++) {
         module = dbg_module_get(dbg, index);
         hex64(base_text, sizeof base_text, module->base);
@@ -885,6 +1964,28 @@ static dbg_status cmd_lm(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t ar
                 module->symbol_file);
     }
     return DBG_OK;
+}
+
+static void print_inline_chain(IN OUT dbg_ctx *dbg, IN uint64_t addr)
+{
+    const sym_module *module;
+    const sym_inline *site;
+    uint32_t          index;
+    uint32_t          depth;
+
+    module = sym_module_at(dbg, addr);
+    if (!module)
+        return;
+    depth = 0;
+    for (index = sym_inline_at(module, addr); index != SYM_NO_INLINE && depth < module->inline_count;
+         index = site->parent, depth++) {
+        site = &module->inlines[index];
+        if (site->call_file < module->file_count)
+            dbg_out(dbg, DBG_OUT_NORMAL, "  inlined %s, called from %s(%u)\n", site->name,
+                    module->files[site->call_file].path, site->call_line);
+        else
+            dbg_out(dbg, DBG_OUT_NORMAL, "  inlined %s\n", site->name);
+    }
 }
 
 static dbg_status cmd_ln(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
@@ -897,7 +1998,7 @@ static dbg_status cmd_ln(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_
 
     (void)arg;
     if (cmd_at_end(args)) {
-        if (dbg_get_state(dbg) != DBG_STATE_STOPPED)
+        if (!dbg_cpu_stopped(dbg, dbg_current_cpu(dbg)))
             return cmd_fail(args, NULL, "expected an address");
         addr = dbg_pc(dbg);
     } else {
@@ -916,6 +2017,7 @@ static dbg_status cmd_ln(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_
     if (dbg_source_at(dbg, addr, &source))
         dbg_out(dbg, DBG_OUT_NORMAL, "  %s(%u)%s\n", source.file, source.line,
                 source.file_found ? "" : " [file not found, see .srcpath]");
+    print_inline_chain(dbg, addr);
     return DBG_OK;
 }
 
@@ -941,16 +2043,16 @@ static void print_find_match(IN dbg_ctx *dbg, IN const dbg_find_match *match)
     dot = strrchr(name, '.');
     module_len = dot && dot != name ? (int)(dot - name) : (int)strlen(name);
     if (match->is_pe)
-        dbg_out(dbg, DBG_OUT_NORMAL, "lds %.*s %" PRIx64 "        ; %s offset 0x%" PRIx64
+        dbg_out(dbg, DBG_OUT_NORMAL, "load %.*s %" PRIx64 "        ; %s offset 0x%" PRIx64
                 " rva 0x%x%s\n", module_len, name, match->base, name, match->offset, match->rva,
                 match->aligned ? "" : " (unaligned base)");
     else if (match->is_elf)
-        dbg_out(dbg, DBG_OUT_NORMAL, "lds %.*s %" PRIx64 "        ; %s offset 0x%" PRIx64
+        dbg_out(dbg, DBG_OUT_NORMAL, "load %.*s %" PRIx64 "        ; %s offset 0x%" PRIx64
                 " vaddr %" PRIx64 ", ELF load bias %" PRIx64 "%s\n", module_len, name,
                 match->base, name, match->offset, match->vaddr, match->base,
                 match->aligned ? "" : " (unaligned bias)");
     else
-        dbg_out(dbg, DBG_OUT_NORMAL, "lds %.*s %" PRIx64 "        ; %s offset 0x%" PRIx64
+        dbg_out(dbg, DBG_OUT_NORMAL, "load %.*s %" PRIx64 "        ; %s offset 0x%" PRIx64
                 " (not a PE image)\n", module_len, name, match->base, name, match->offset);
 }
 
@@ -973,6 +2075,8 @@ static dbg_status eval_word(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint
     word_args.cursor = word;
     word_args.err_at = NULL;
     word_args.err[0] = '\0';
+    word_args.cpus = NULL;
+    word_args.reported = false;
     status = expr_eval(dbg, &word_args, number);
     if (status == DBG_OK && !cmd_at_end(&word_args))
         status = cmd_fail(&word_args, NULL, "unexpected '%s'", word_args.cursor);
@@ -1011,7 +2115,7 @@ static void describe_image(IN const dbg_image *image, OUT char *detail, IN size_
     detail[0] = '\0';
     if (image->debug_path[0])
         len += (size_t)snprintf(detail + len, cap - len, ", pdb %s", image->debug_path);
-    else if (image->file[0])
+    else if (image->file[0] && !image->ids_match)
         len += (size_t)snprintf(detail + len, cap - len, ", file %s", image->file);
     if (image->build_id_len && len < cap)
         len += (size_t)snprintf(detail + len, cap - len, ", build-id ");
@@ -1045,18 +2149,23 @@ static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr)
         return DBG_OK;
     }
     describe_image(&image, detail, sizeof detail);
-    if (image.linked)
-        dbg_out(dbg, DBG_OUT_NORMAL, "lds %s %" PRIx64 "        ; ELF linked at its addresses, "
+    if (image.ids_match)
+        dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; %s image %" PRIx64 "-%" PRIx64
+                "%s, .ids matched by fingerprint %016" PRIx64 "\n", image.file, image.bias,
+                image_format_name(image.format), image.base, image.base + image.size, detail,
+                image.fingerprint);
+    else if (image.linked)
+        dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; ELF linked at its addresses, "
                 "code %" PRIx64 "-%" PRIx64 "%s\n", image.name, image.bias, image.base,
                 image.base + image.size, detail);
     else if (image.name[0])
-        dbg_out(dbg, DBG_OUT_NORMAL, "lds %s %" PRIx64 "        ; %s image %" PRIx64 "-%" PRIx64
+        dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; %s image %" PRIx64 "-%" PRIx64
                 "%s\n", image.name, image.bias, image_format_name(image.format), image.base,
                 image.base + image.size, detail);
     else
         dbg_out(dbg, DBG_OUT_NORMAL,
                 "%s image %" PRIx64 "-%" PRIx64 "%s, but no debug record names it and no file "
-                "in the executable folders matches it\n  load it with lds <file> %" PRIx64 "\n",
+                "in the executable folders matches it\n  load it with: load <file> %" PRIx64 "\n",
                 image_format_name(image.format), image.base, image.base + image.size, detail,
                 image.bias);
     return DBG_OK;
@@ -1153,8 +2262,8 @@ static void home_space(IN OUT dbg_ctx *dbg, IN const dbg_frame *frame, OUT char 
     uint32_t index;
 
     done = 0;
-    if (!frame->have_cfa ||
-        dbg_read_mem(dbg, EM_SPACE_VIRT, frame->cfa, slots, sizeof slots, &done) != DBG_OK ||
+    if (!frame->have_caller_sp ||
+        dbg_read_mem(dbg, EM_SPACE_VIRT, frame->caller_sp, slots, sizeof slots, &done) != DBG_OK ||
         done != sizeof slots) {
         snprintf(buf, cap, "%-71s", "(not available)");
         return;
@@ -1173,7 +2282,7 @@ static bool print_frame(IN OUT void *user, IN const dbg_frame *frame)
     char           args[96];
 
     listing = user;
-    if (!dbg_sym_format(listing->dbg, frame->pc, site, sizeof site))
+    if (!dbg_frame_format(listing->dbg, frame, site, sizeof site))
         snprintf(site, sizeof site, "0x%016" PRIx64, frame->pc);
     if (listing->mode == STACK_CALLS) {
         dbg_out(listing->dbg, DBG_OUT_NORMAL, "%02x %s\n", frame->number, site);
@@ -1194,9 +2303,9 @@ static bool print_frame(IN OUT void *user, IN const dbg_frame *frame)
     }
     if (listing->mode == STACK_VERBOSE)
         dbg_frame_params(listing->dbg, frame, print_param, listing->dbg);
-    if (!frame->have_cfa)
+    if (!frame->have_caller_sp && !frame->is_inline)
         dbg_out(listing->dbg, DBG_OUT_NORMAL,
-                "   (no unwind information here: load the module's symbols with lds)\n");
+                "   (no unwind information here: load the module's symbols with load)\n");
     return true;
 }
 
@@ -1235,8 +2344,17 @@ static dbg_status cmd_frame(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintp
     dbg_frame     frame;
     uint64_t      number;
     dbg_status    status;
+    bool          show_regs;
 
     (void)arg;
+    show_regs = false;
+    cmd_skip_ws(args);
+    if (args->cursor[0] == '/' && (args->cursor[1] == 'r' || args->cursor[1] == 'R') &&
+        (!args->cursor[2] || args->cursor[2] == ' ' || args->cursor[2] == '\t')) {
+        show_regs = true;
+        args->cursor += 2;
+        cmd_skip_ws(args);
+    }
     if (!cmd_at_end(args)) {
         status = expr_eval(dbg, args, &number);
         if (status == DBG_OK)
@@ -1253,6 +2371,8 @@ static dbg_status cmd_frame(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintp
     listing.mode = STACK_PLAIN;
     listing.args = false;
     print_frame(&listing, &frame);
+    if (show_regs)
+        print_frame_regs(dbg, false);
     return DBG_OK;
 }
 
@@ -1278,7 +2398,7 @@ static dbg_status arg_snapshot(IN const dbg_ctx *dbg, IN OUT cmd_args *args,
     cmd_skip_ws(args);
     number_at = args->cursor;
     if (!isdigit((unsigned char)*args->cursor))
-        return cmd_fail(args, NULL, "expected a snapshot number (see .snapshots)");
+        return cmd_fail(args, NULL, "expected a snapshot number (see snaplist)");
     number = strtoul(args->cursor, &number_end, 10);
     args->cursor = number_end;
     status = arg_end(args);
@@ -1286,7 +2406,7 @@ static dbg_status arg_snapshot(IN const dbg_ctx *dbg, IN OUT cmd_args *args,
         return status;
     found = snap_with_id(dbg, (uint32_t)number);
     if (!found)
-        return cmd_fail(args, number_at, "no snapshot %lu (see .snapshots)", number);
+        return cmd_fail(args, number_at, "no snapshot %lu (see snaplist)", number);
     *snap = *found;
     return DBG_OK;
 }
@@ -1337,7 +2457,7 @@ static dbg_status cmd_load(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintpt
             snap.vm_id);
     status = dbg_snap_load(dbg, snap.id);
     if (status == DBG_E_BADARG)
-        return cmd_fail(args, NULL, "snapshot %u is no longer on the target, run .snapshots",
+        return cmd_fail(args, NULL, "snapshot %u is no longer on the target, run snaplist",
                         snap.id);
     return status;
 }
@@ -1355,7 +2475,7 @@ static dbg_status cmd_snapdel(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uin
         return status;
     status = dbg_snap_delete(dbg, snap.id);
     if (status == DBG_E_BADARG)
-        return cmd_fail(args, NULL, "snapshot %u is no longer on the target, run .snapshots",
+        return cmd_fail(args, NULL, "snapshot %u is no longer on the target, run snaplist",
                         snap.id);
     if (status == DBG_OK)
         dbg_out(dbg, DBG_OUT_NORMAL, "deleted snapshot %u '%s' (vm id %s)\n", snap.id, snap.name,
@@ -1402,6 +2522,12 @@ static dbg_status cmd_dx(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_
 {
     (void)arg;
     return value_dx(dbg, args);
+}
+
+static dbg_status cmd_dt(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    (void)arg;
+    return value_dt(dbg, args);
 }
 
 static dbg_status cmd_dv(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
@@ -1454,7 +2580,7 @@ static dbg_status cmd_x(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg
     if (!pattern[0])
         return cmd_fail(args, pattern_at, "expected a pattern, like module!func*");
     if (!dbg_module_count(dbg)) {
-        dbg_out(dbg, DBG_OUT_NORMAL, "no symbols loaded (use lds)\n");
+        dbg_out(dbg, DBG_OUT_NORMAL, "no symbols loaded (use load)\n");
         return DBG_OK;
     }
     listing.dbg = dbg;
@@ -1501,33 +2627,42 @@ static dbg_status cmd_path(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintpt
 static dbg_status cmd_help(IN dbg_ctx *dbg, IN cmd_args *args, IN uintptr_t arg);
 
 static const cmd_def commands[] = {
-    { "g",           cmd_go,         0,                       CMD_STOPPED,
+    { "g",           cmd_go,         0,                       CMD_STOPPED | CMD_RUN,
       "g",                          "continue" },
-    { "t",           cmd_step,       STEP_INTO,               CMD_STOPPED | CMD_REPEAT,
+    { "wake",        cmd_wake,       0,                       CMD_STOPPED | CMD_RUN,
+      "wake",                       "run every processor until this one executes an instruction" },
+    { "hold",        cmd_hold,       1,                       CMD_STOPPED | CMD_RUN,
+      "hold",                       "keep this processor where it is while the others run" },
+    { "unhold",      cmd_hold,       0,                       CMD_STOPPED | CMD_RUN,
+      "unhold",                     "let a held processor run again" },
+    { "t",           cmd_step,       STEP_INTO,               CMD_STOPPED | CMD_REPEAT | CMD_RUN,
       "t",                          "step into (one instruction)" },
-    { "p",           cmd_step,       STEP_OVER,               CMD_STOPPED | CMD_REPEAT,
+    { "p",           cmd_step,       STEP_OVER,               CMD_STOPPED | CMD_REPEAT | CMD_RUN,
       "p",                          "step over calls, int, syscall, rep" },
-    { "gu",          cmd_step,       STEP_OUT,                CMD_STOPPED,
+    { "gu",          cmd_step,       STEP_OUT,                CMD_STOPPED | CMD_RUN,
       "gu",                         "step out: run to the return address of this function" },
-    { "ts",          cmd_step,       STEP_LINE_INTO,          CMD_STOPPED | CMD_REPEAT,
+    { "ts",          cmd_step,       STEP_LINE_INTO,          CMD_STOPPED | CMD_REPEAT | CMD_RUN,
       "ts",                         "step into, one source line" },
-    { "ps",          cmd_step,       STEP_LINE_OVER,          CMD_STOPPED | CMD_REPEAT,
+    { "ps",          cmd_step,       STEP_LINE_OVER,          CMD_STOPPED | CMD_REPEAT | CMD_RUN,
       "ps",                         "step over, one source line" },
-    { "pc",          cmd_step,       STEP_TO_CALL,            CMD_STOPPED | CMD_REPEAT,
+    { "pc",          cmd_step,       STEP_TO_CALL,            CMD_STOPPED | CMD_REPEAT | CMD_RUN,
       "pc",                         "run to the next call instruction" },
-    { "ph",          cmd_step,       STEP_TO_BRANCH,          CMD_STOPPED | CMD_REPEAT,
+    { "ph",          cmd_step,       STEP_TO_BRANCH,          CMD_STOPPED | CMD_REPEAT | CMD_RUN,
       "ph",                         "run to the next branch, call or return" },
     { "l+t",         cmd_source_mode, 1,                      0,
       "l+t",                        "t, p, F10 and F11 step by source line" },
     { "l-t",         cmd_source_mode, 0,                      0,
       "l-t",                        "t, p, F10 and F11 step by instruction" },
-    { "u",           cmd_unasm,      0,                       CMD_TARGET | CMD_REPEAT,
+    { "u",           cmd_unasm,      0,                       CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_EXEC_NOARG,
       "u [addr] [L count]",         "disassemble" },
+    { "ub",          cmd_unasm_back, 0,                       CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_EXEC_NOARG,
+      "ub [addr] [L count]",        "disassemble the instructions before addr (pc); uses "
+                                    "symbols / .pdata to find where they start" },
     { "pause",       cmd_pause,      0,                       CMD_TARGET,
       "pause",                      "pause the running target" },
-    { "bp",          cmd_bp,         0,                       0,
-      "bp <addr>",                  "add an execute breakpoint" },
-    { "ba",          cmd_ba,         0,                       0,
+    { "bp",          cmd_bp,         0,                       CMD_CPU_FILTER | CMD_VM,
+      "bp <addr>",                  "add an execute breakpoint (~<n> bp: only processor n stops)" },
+    { "ba",          cmd_ba,         0,                       CMD_CPU_FILTER,
       "ba <e|r|w|a> <size> <addr>", "add a data / hardware breakpoint" },
     { "bl",          cmd_bl,         0,                       0,
       "bl",                         "list breakpoints" },
@@ -1537,47 +2672,51 @@ static const cmd_def commands[] = {
       "bd <n...|*>",                "disable breakpoints" },
     { "be",          cmd_bc,         2,                       0,
       "be <n...|*>",                "enable breakpoints" },
-    { "r",           cmd_reg,        0,                       CMD_STOPPED,
-      "r [reg[=expr]]",             "show registers, or set one" },
-    { "db",          cmd_dump,       MEM_ARG(1, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT,
+    { "r",           cmd_reg,        0,                       CMD_STOPPED | CMD_VM,
+      "r [reg[=expr]]",             "show registers (of the .frame frame), or set one" },
+    { "db",          cmd_dump,       MEM_ARG(1, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT | CMD_VM,
       "db [range]",                 "dump bytes" },
-    { "dw",          cmd_dump,       MEM_ARG(2, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT,
+    { "dw",          cmd_dump,       MEM_ARG(2, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT | CMD_VM,
       "dw [range]",                 "dump words" },
-    { "dd",          cmd_dump,       MEM_ARG(4, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT,
+    { "dd",          cmd_dump,       MEM_ARG(4, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT | CMD_VM,
       "dd [range]",                 "dump dwords" },
-    { "dq",          cmd_dump,       MEM_ARG(8, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT,
+    { "dq",          cmd_dump,       MEM_ARG(8, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT | CMD_VM,
       "dq [range]",                 "dump qwords" },
-    { "da",          cmd_dump,       MEM_ARG(1, FMT_ASCII, 0),   CMD_TARGET,
+    { "da",          cmd_dump,       MEM_ARG(1, FMT_ASCII, 0),   CMD_TARGET | CMD_VM,
       "da [range]",                 "dump an ASCII string" },
-    { "du",          cmd_dump,       MEM_ARG(2, FMT_UNICODE, 0), CMD_TARGET,
+    { "du",          cmd_dump,       MEM_ARG(2, FMT_UNICODE, 0), CMD_TARGET | CMD_VM,
       "du [range]",                 "dump a UTF-16 string" },
-    { "!db",         cmd_dump,       MEM_ARG(1, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT,
+    { "!db",         cmd_dump,       MEM_ARG(1, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT | CMD_VM,
       "!db [range]",                "dump bytes at a physical address" },
-    { "!dw",         cmd_dump,       MEM_ARG(2, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT,
+    { "!dw",         cmd_dump,       MEM_ARG(2, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT | CMD_VM,
       "!dw [range]",                "dump words at a physical address" },
-    { "!dd",         cmd_dump,       MEM_ARG(4, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT,
+    { "!dd",         cmd_dump,       MEM_ARG(4, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT | CMD_VM,
       "!dd [range]",                "dump dwords at a physical address" },
-    { "!dq",         cmd_dump,       MEM_ARG(8, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT,
+    { "!dq",         cmd_dump,       MEM_ARG(8, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT | CMD_VM,
       "!dq [range]",                "dump qwords at a physical address" },
-    { "eb",          cmd_edit,       MEM_ARG(1, FMT_HEX, 0),     CMD_TARGET,
+    { "eb",          cmd_edit,       MEM_ARG(1, FMT_HEX, 0),     CMD_TARGET | CMD_VM,
       "eb <addr> <values>",         "write bytes" },
-    { "ew",          cmd_edit,       MEM_ARG(2, FMT_HEX, 0),     CMD_TARGET,
+    { "ew",          cmd_edit,       MEM_ARG(2, FMT_HEX, 0),     CMD_TARGET | CMD_VM,
       "ew <addr> <values>",         "write words" },
-    { "ed",          cmd_edit,       MEM_ARG(4, FMT_HEX, 0),     CMD_TARGET,
+    { "ed",          cmd_edit,       MEM_ARG(4, FMT_HEX, 0),     CMD_TARGET | CMD_VM,
       "ed <addr> <values>",         "write dwords" },
-    { "eq",          cmd_edit,       MEM_ARG(8, FMT_HEX, 0),     CMD_TARGET,
+    { "eq",          cmd_edit,       MEM_ARG(8, FMT_HEX, 0),     CMD_TARGET | CMD_VM,
       "eq <addr> <values>",         "write qwords" },
-    { "!eb",         cmd_edit,       MEM_ARG(1, FMT_HEX, 1),     CMD_TARGET,
+    { "!eb",         cmd_edit,       MEM_ARG(1, FMT_HEX, 1),     CMD_TARGET | CMD_VM,
       "!eb <addr> <values>",        "write bytes at a physical address" },
-    { "!ew",         cmd_edit,       MEM_ARG(2, FMT_HEX, 1),     CMD_TARGET,
+    { "!ew",         cmd_edit,       MEM_ARG(2, FMT_HEX, 1),     CMD_TARGET | CMD_VM,
       "!ew <addr> <values>",        "write words at a physical address" },
-    { "!ed",         cmd_edit,       MEM_ARG(4, FMT_HEX, 1),     CMD_TARGET,
+    { "!ed",         cmd_edit,       MEM_ARG(4, FMT_HEX, 1),     CMD_TARGET | CMD_VM,
       "!ed <addr> <values>",        "write dwords at a physical address" },
-    { "!eq",         cmd_edit,       MEM_ARG(8, FMT_HEX, 1),     CMD_TARGET,
+    { "!eq",         cmd_edit,       MEM_ARG(8, FMT_HEX, 1),     CMD_TARGET | CMD_VM,
       "!eq <addr> <values>",        "write qwords at a physical address" },
-    { "!vtop",       cmd_vtop,       0,                       CMD_TARGET,
-      "!vtop <addr>",               "translate a virtual address" },
-    { "?",           cmd_eval,       0,                       0,
+    { "!pte",        cmd_pte,        0,                       CMD_STOPPED | CMD_VM,
+      "!pte <addr>",                "walk the page tables for a virtual address, every level" },
+    { "!ept",        cmd_ept,        0,                       CMD_STOPPED,
+      "!ept <gpa> [eptp]",          "walk the EPT (the current VMCS's, or eptp) for a guest-physical address" },
+    { "!idt",        cmd_idt,        0,                       CMD_STOPPED,
+      "!idt [vector]",              "interrupt table in the cpu's mode, with handler symbols" },
+    { "?",           cmd_eval,       0,                       CMD_VM,
       "? <expr>",                   "evaluate an expression" },
     { ".connect",    cmd_connect,    0,                       0,
       ".connect [host[:port]]",     "connect to a stub (default 127.0.0.1:4242)" },
@@ -1585,37 +2724,44 @@ static const cmd_def commands[] = {
       ".disconnect",                "close the connection" },
     { ".monitor",    cmd_monitor,    0,                       CMD_TARGET,
       ".monitor <text>",            "send a target-specific command" },
-    { "lds",         cmd_lds,        0,                       0,
-      "lds <file> <base|start end>", "load module symbols at base, or find it in a range" },
+    { "load",        cmd_load_syms,  0,                       0,
+      "load <file> <base|start end>", "load module symbols at base, or find it in a range" },
+    { "unload",      cmd_unload,     0,                       0,
+      "unload <module|addr|*>",     "unload a module's symbols (by name, an address in it, or all)" },
     { "lm",          cmd_lm,         0,                       0,
       "lm",                         "list modules with symbols" },
     { "ln",          cmd_ln,         0,                       0,
       "ln [addr]",                  "nearest symbol and source line" },
-    { "k",           cmd_stack,      STACK_PLAIN,             CMD_STOPPED,
+    { "k",           cmd_stack,      STACK_PLAIN,             CMD_STOPPED | CMD_VM | CMD_EXEC_CTX,
       "k [frames]",                 "call stack: Child-SP, return address, call site" },
-    { "kc",          cmd_stack,      STACK_CALLS,             CMD_STOPPED,
+    { "kc",          cmd_stack,      STACK_CALLS,             CMD_STOPPED | CMD_VM | CMD_EXEC_CTX,
       "kc [frames]",                "call stack: call sites only" },
-    { "kv",          cmd_stack,      STACK_VERBOSE,           CMD_STOPPED,
+    { "kv",          cmd_stack,      STACK_VERBOSE,           CMD_STOPPED | CMD_VM | CMD_EXEC_CTX,
       "kv [frames]",                "call stack with home-space args and parameters" },
+    { "~",           cmd_cpu,        0,                       CMD_TARGET,
+      "~ | ~<n>s | ~<cpus> <cmd>",  "list, switch, or run a command on: n n-m n,m * ! (others) !n" },
     { ".frame",      cmd_frame,      0,                       CMD_STOPPED,
-      ".frame [n]",                 "show or select the frame used by dv, dx and Locals" },
+      ".frame [/r] [n]",            "show or select the frame used by r, dv, dx and Locals" },
     { "dv",          cmd_dv,         0,                       CMD_STOPPED,
       "dv",                         "locals and parameters of the current function" },
     { "dx",          cmd_dx,         0,                       CMD_TARGET,
       "dx <expr>",                  "show a variable: name, a.b, p->b, a[n], *p, &a" },
+    { "dt",          cmd_dt,         0,                       0,
+      "dt [-r[n]] [module!]type [addr]", "show a type's members, or the memory at addr as that "
+                                         "type; -r expands nested structs" },
     { "x",           cmd_x,          0,                       0,
       "x [module!]pattern",         "list symbols matching * and ? (any case)" },
     { "find",        cmd_find_module, 0,                      CMD_TARGET,
-      "find <addr> [<ext> [L<len>] [dir]]", "find the image holding addr (header walk), or "
+      "find <addr> [<ext> [L<len>] [dir]]", "find the image holding addr (from images folder), or "
                                             "search files for its bytes" },
-    { ".save",       cmd_save,       0,                       CMD_STOPPED,
-      ".save [name]",               "save a snapshot; an existing name updates that snapshot" },
-    { ".load",       cmd_load,       0,                       CMD_STOPPED,
-      ".load <n>",                  "restore snapshot n (see .snapshots)" },
-    { ".snapshots",  cmd_snapshots,  0,                       CMD_TARGET,
-      ".snapshots",                 "list the target's snapshots and number them" },
-    { ".snapdel",    cmd_snapdel,    0,                       CMD_TARGET,
-      ".snapdel <n>",               "delete snapshot n (see .snapshots)" },
+    { "snapsave",    cmd_save,       0,                       CMD_STOPPED,
+      "snapsave [name]",            "save a snapshot; an existing name updates that snapshot" },
+    { "snapload",    cmd_load,       0,                       CMD_STOPPED,
+      "snapload <n>",               "restore snapshot n (see snaplist)" },
+    { "snaplist",    cmd_snapshots,  0,                       CMD_TARGET,
+      "snaplist",                   "list the target's snapshots and number them" },
+    { "snapdel",     cmd_snapdel,    0,                       CMD_TARGET,
+      "snapdel <n>",                "delete snapshot n (see snaplist)" },
     { ".sympath",    cmd_path,       PATH_SYMBOL,             0,
       ".sympath [\"dir;dir\"]",       "show or set the symbol folders" },
     { ".srcpath",    cmd_path,       PATH_SOURCE,             0,
@@ -1638,6 +2784,9 @@ static dbg_status cmd_help(IN dbg_ctx *dbg, IN cmd_args *args, IN uintptr_t arg)
             "Expressions: numbers are hex (0n10 decimal, 0y101 binary), registers (rax, @eax),\n"
             "  + - * / %% << >> & | ^ == != < > ~ !, poi(addr) by() wo() dwo() qwo(),\n"
             "  symbols as function, module!function or module.\n"
+            "Guest (VMX): prefix v for the current guest's virtual addresses and registers\n"
+            "  (vdb, veb, vu, vub, v?, vr, vk, vbp, !vpte) and !v for its physical addresses\n"
+            "  (!vdb, !veb). Stopped in the guest, k and u without an address show the guest.\n"
             "Ranges: <addr> L<count> or <start> <end>. ';' separates commands; an empty line\n"
             "  repeats the last step or dump.\n");
     return DBG_OK;
@@ -1653,6 +2802,22 @@ static const cmd_def *cmd_find(IN const char *name, IN size_t len)
     return NULL;
 }
 
+static const cmd_def *cmd_find_vm(IN const char *name, IN size_t len)
+{
+    const cmd_def *def;
+    char           base[16];
+
+    def = NULL;
+    if (len >= 2 && len <= sizeof base && name[0] == 'v') {
+        def = cmd_find(name + 1, len - 1);
+    } else if (len >= 3 && len <= sizeof base && name[0] == '!' && name[1] == 'v') {
+        base[0] = '!';
+        memcpy(base + 1, name + 2, len - 2);
+        def = cmd_find(base, len - 1);
+    }
+    return def && (def->flags & CMD_VM) ? def : NULL;
+}
+
 static void report(IN dbg_ctx *dbg, IN const cmd_args *args)
 {
     int column;
@@ -1661,25 +2826,111 @@ static void report(IN dbg_ctx *dbg, IN const cmd_args *args)
     dbg_out(dbg, DBG_OUT_ERROR, "%*s^ %s\n", column, "", args->err);
 }
 
-static dbg_status exec_one(IN OUT dbg_ctx *dbg, IN const char *line, IN const char *cmd)
+static dbg_status run_def(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN const cmd_def *def,
+                          IN bool guest)
+{
+    guest_overlay *saved;
+    uint8_t        saved_space;
+    dbg_status     status;
+
+    if (!guest)
+        return def->fn(dbg, args, def->arg);
+    status = guest_prepare(dbg);
+    if (status != DBG_OK)
+        return status;
+    saved = malloc(sizeof *saved);
+    if (!saved)
+        return DBG_E_NOMEM;
+    saved_space = dbg->space;
+    guest_overlay_begin(dbg, saved);
+    dbg->space = DBG_SPACE_GUEST;
+    dbg->guest.fault_text[0] = '\0';
+    status = def->fn(dbg, args, def->arg);
+    dbg->space = saved_space;
+    guest_overlay_end(dbg, saved);
+    free(saved);
+    return status;
+}
+
+static dbg_status run_on_cpus(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN const cmd_def *def,
+                              IN bool guest)
+{
+    const char *start;
+    uint32_t    stops;
+    uint32_t    frame_number;
+    uint16_t    original;
+    uint16_t    members;
+    uint16_t    cpu;
+    dbg_status  status;
+    dbg_status  last;
+
+    args->reported = true;
+
+    members = dbg_cpu_set_get_count(dbg, args->cpus, NULL);
+    original = dbg_current_cpu(dbg);
+    frame_number = dbg_get_frame(dbg);
+    stops = dbg->stop_count;
+    start = args->cursor;
+    last = DBG_OK;
+    for (cpu = 0; cpu < dbg_cpu_count(dbg) && cpu < DBG_MAX_CPUS; cpu++) {
+        if (!dbg_cpu_set_has(args->cpus, cpu))
+            continue;
+        if (members > 1)
+            dbg_out(dbg, DBG_OUT_NORMAL, "CPU %x:\n", cpu);
+        if (!dbg_cpu_stopped(dbg, cpu)) {
+            dbg_out(dbg, DBG_OUT_ERROR, "%s: CPU %x is %s\n", def->name, cpu,
+                    cpu_unreadable(dbg, cpu));
+            last = DBG_E_RUNNING;
+            continue;
+        }
+        status = dbg_set_cpu(dbg, cpu);
+        if (status == DBG_OK) {
+            args->cursor = start;
+            args->err_at = NULL;
+            args->err[0] = '\0';
+            status = run_def(dbg, args, def, guest);
+        }
+        if (status != DBG_OK) {
+            if (args->err[0])
+                report(dbg, args);
+            else
+                dbg_out(dbg, DBG_OUT_ERROR, "%s: %s\n", def->name, dbg_status_str(status));
+            last = status;
+        }
+        if (dbg->stop_count != stops)
+            return last;
+    }
+    if (dbg_cpu_stopped(dbg, original) && dbg_set_cpu(dbg, original) == DBG_OK && frame_number)
+        dbg_set_frame(dbg, frame_number);
+    return last;
+}
+
+static dbg_status exec_command(IN OUT dbg_ctx *dbg, IN const char *line, IN const char *cmd,
+                               OPT_IN const dbg_cpu_set *cpus)
 {
     const cmd_def *def;
     const char    *name;
     char           lower_name[16];
+    const char    *shown;
     cmd_args       args;
     size_t         len;
     size_t         index;
+    bool           guest;
     dbg_status     status;
 
     args.line = line;
     args.cursor = cmd;
     args.err_at = NULL;
     args.err[0] = '\0';
+    args.cpus = cpus;
+    args.reported = false;
     if (cmd_at_end(&args))
         return DBG_OK;
 
     name = args.cursor;
-    if (*args.cursor == '?') {
+    if ((*args.cursor == 'v' || *args.cursor == 'V') && args.cursor[1] == '?') {
+        args.cursor += 2;
+    } else if (*args.cursor == '?' || *args.cursor == '~') {
         args.cursor++;
     } else {
         if (*args.cursor == '!' || *args.cursor == '.')
@@ -1699,13 +2950,20 @@ static dbg_status exec_one(IN OUT dbg_ctx *dbg, IN const char *line, IN const ch
     lower_name[index] = '\0';
 
     def = len < sizeof lower_name ? cmd_find(lower_name, len) : NULL;
+    guest = false;
+    if (!def && len < sizeof lower_name) {
+        def = cmd_find_vm(lower_name, len);
+        guest = def != NULL;
+    }
+    shown = guest ? lower_name : (def ? def->name : NULL);
     if (!def) {
         cmd_fail(&args, name, "unknown command '%.*s' (try help)", (int)(len ? len : 1), name);
         report(dbg, &args);
         return DBG_E_BADARG;
     }
-    if (*args.cursor && *args.cursor != ' ' && *args.cursor != '\t' && def->name[0] != '?') {
-        cmd_fail(&args, NULL, "expected a space after '%s'", def->name);
+    if (*args.cursor && *args.cursor != ' ' && *args.cursor != '\t' && def->name[0] != '?' &&
+        def->name[0] != '~') {
+        cmd_fail(&args, NULL, "expected a space after '%s'", shown);
         report(dbg, &args);
         return DBG_E_BADARG;
     }
@@ -1714,20 +2972,53 @@ static dbg_status exec_one(IN OUT dbg_ctx *dbg, IN const char *line, IN const ch
         dbg_out(dbg, DBG_OUT_ERROR, "%s: not connected (use .connect)\n", def->name);
         return DBG_E_DISCONNECTED;
     }
-    if ((def->flags & CMD_STOPPED) && dbg_get_state(dbg) != DBG_STATE_STOPPED) {
-        dbg_out(dbg, DBG_OUT_ERROR, "%s: the target is running (use pause)\n", def->name);
+    if ((def->flags & CMD_STOPPED) && !cpus && !dbg_cpu_stopped(dbg, dbg_current_cpu(dbg))) {
+        if (dbg_cpu_held(dbg, dbg_current_cpu(dbg)))
+            dbg_out(dbg, DBG_OUT_ERROR, "%s: CPU %x is %s (use pause)\n", def->name,
+                    dbg_current_cpu(dbg), cpu_unreadable(dbg, dbg_current_cpu(dbg)));
+        else
+            dbg_out(dbg, DBG_OUT_ERROR, "%s: the target is running (use pause)\n", def->name);
         return DBG_E_RUNNING;
     }
+    if (cpus && !(def->flags & (CMD_RUN | CMD_CPU_FILTER)) && def->fn != cmd_cpu &&
+        !(def->flags & (CMD_TARGET | CMD_STOPPED))) {
+        cmd_fail(&args, name, "'%s' does not depend on the processor", def->name);
+        report(dbg, &args);
+        return DBG_E_BADARG;
+    }
 
-    status = def->fn(dbg, &args, def->arg);
-    if (status != DBG_OK) {
+    if (!guest && !cpus && (def->flags & (CMD_EXEC_CTX | CMD_EXEC_NOARG)) && vmx_non_root(dbg) &&
+        ((def->flags & CMD_EXEC_CTX) || cmd_at_end(&args)))
+        guest = true;
+    if (guest && !cpus) {
+        status = guest_prepare(dbg);
+        if (status != DBG_OK) {
+            dbg_out(dbg, DBG_OUT_ERROR, "%s: %s\n", shown, dbg_status_str(status));
+            return status;
+        }
+    }
+    if (cpus && !(def->flags & (CMD_RUN | CMD_CPU_FILTER)) && def->fn != cmd_cpu)
+        status = run_on_cpus(dbg, &args, def, guest);
+    else
+        status = run_def(dbg, &args, def, guest);
+    if (status != DBG_OK && !args.reported) {
         if (args.err[0])
             report(dbg, &args);
+        else if (guest && dbg->guest.fault_text[0])
+            dbg_out(dbg, DBG_OUT_ERROR, "%s: %s\n", shown, dbg->guest.fault_text);
         else
-            dbg_out(dbg, DBG_OUT_ERROR, "%s: %s\n", def->name, dbg_status_str(status));
+            dbg_out(dbg, DBG_OUT_ERROR, "%s: %s\n", shown, dbg_status_str(status));
     }
-    dbg->repeat = (status == DBG_OK && (def->flags & CMD_REPEAT)) ? def->name : NULL;
+    if (def->fn != cmd_cpu) {
+        snprintf(dbg->repeat_name, sizeof dbg->repeat_name, "%s", shown);
+        dbg->repeat = (status == DBG_OK && (def->flags & CMD_REPEAT)) ? dbg->repeat_name : NULL;
+    }
     return status;
+}
+
+static dbg_status exec_one(IN OUT dbg_ctx *dbg, IN const char *line, IN const char *cmd)
+{
+    return exec_command(dbg, line, cmd, NULL);
 }
 
 static char *find_separator(IN char *cmd)

@@ -129,8 +129,8 @@ static bool convert_expression(IN const dwarf_reader *reader, IN const dwarf_uni
                                   location);
     } else if (op == DW_OP_fbreg) {
         offset = dwarf_sleb(&cursor);
-        if (base->kind == FRAME_BASE_CFA) {
-            location->kind = SYM_LOC_CFA;
+        if (base->kind == FRAME_BASE_CALLER_SP) {
+            location->kind = SYM_LOC_CALLER_SP;
             location->offset = offset;
         } else if (base->kind == FRAME_BASE_REG) {
             location->kind = SYM_LOC_REG_RELATIVE;
@@ -178,7 +178,7 @@ void dwarf_frame_base_of(IN const dwarf_reader *reader, IN const dwarf_die *die,
     block_cursor(&cursor, reader, die->unit, value.block, value.block_len);
     op = dwarf_u8(&cursor);
     if (op == DW_OP_call_frame_cfa) {
-        base->kind = FRAME_BASE_CFA;
+        base->kind = FRAME_BASE_CALLER_SP;
     } else if (op >= DW_OP_reg0 && op <= DW_OP_reg31) {
         base->reg = dwarf_reg(reader->input->machine, op - DW_OP_reg0);
         base->kind = FRAME_BASE_REG;

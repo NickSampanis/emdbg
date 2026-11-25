@@ -68,9 +68,9 @@ typedef struct cfi_cie {
 } cfi_cie;
 
 typedef struct cfi_row {
-    uint64_t cfa_reg;
-    int64_t  cfa_offset;
-    bool     cfa_expression;
+    uint64_t caller_sp_reg;
+    int64_t  caller_sp_offset;
+    bool     caller_sp_expression;
     uint8_t  kind[CFI_REGS];
     int64_t  value[CFI_REGS];
 } cfi_row;
@@ -498,28 +498,28 @@ static bool run_extended(IN OUT cfi_state *state, IN OUT dwarf_cursor *cursor, I
                 state->row = state->stack[--state->depth];
             return true;
         case DW_CFA_def_cfa:
-            state->row.cfa_reg = dwarf_uleb(cursor);
-            state->row.cfa_offset = (int64_t)dwarf_uleb(cursor);
-            state->row.cfa_expression = false;
+            state->row.caller_sp_reg = dwarf_uleb(cursor);
+            state->row.caller_sp_offset = (int64_t)dwarf_uleb(cursor);
+            state->row.caller_sp_expression = false;
             return true;
         case DW_CFA_def_cfa_sf:
-            state->row.cfa_reg = dwarf_uleb(cursor);
-            state->row.cfa_offset = dwarf_sleb(cursor) * state->cie->data_align;
-            state->row.cfa_expression = false;
+            state->row.caller_sp_reg = dwarf_uleb(cursor);
+            state->row.caller_sp_offset = dwarf_sleb(cursor) * state->cie->data_align;
+            state->row.caller_sp_expression = false;
             return true;
         case DW_CFA_def_cfa_reg:
-            state->row.cfa_reg = dwarf_uleb(cursor);
-            state->row.cfa_expression = false;
+            state->row.caller_sp_reg = dwarf_uleb(cursor);
+            state->row.caller_sp_expression = false;
             return true;
         case DW_CFA_def_cfa_offset:
-            state->row.cfa_offset = (int64_t)dwarf_uleb(cursor);
+            state->row.caller_sp_offset = (int64_t)dwarf_uleb(cursor);
             return true;
         case DW_CFA_def_cfa_off_sf:
-            state->row.cfa_offset = dwarf_sleb(cursor) * state->cie->data_align;
+            state->row.caller_sp_offset = dwarf_sleb(cursor) * state->cie->data_align;
             return true;
         case DW_CFA_def_cfa_expr:
             dwarf_skip(cursor, dwarf_uleb(cursor));
-            state->row.cfa_expression = true;
+            state->row.caller_sp_expression = true;
             return true;
         case DW_CFA_expression:
         case DW_CFA_val_expression:
@@ -578,8 +578,8 @@ static bool run_program(IN OUT cfi_state *state, IN uint64_t start, IN uint64_t 
     return !cursor.failed;
 }
 
-bool cfi_unwind_rule(IN const sym_module *module, IN uint64_t lookup, OUT unwind_result *rule,
-                     OUT bool *covered)
+bool frame_cfi_unwind(IN const sym_module *module, IN uint64_t lookup, OUT unwind_result *rule,
+                      OUT bool *covered)
 {
     const cfi_table *table;
     const cfi_fde   *fde;
@@ -612,21 +612,21 @@ bool cfi_unwind_rule(IN const sym_module *module, IN uint64_t lookup, OUT unwind
     state->target = lookup - module->bias;
     ok = ok && run_program(state, fde->instructions, fde->entry_end);
     memset(rule, 0, sizeof *rule);
-    base = dwarf_gpr(table->machine, state->row.cfa_reg);
-    if (!ok || state->row.cfa_expression || base < 0 ||
+    base = dwarf_gpr(table->machine, state->row.caller_sp_reg);
+    if (!ok || state->row.caller_sp_expression || base < 0 ||
         (cie.ra_column < CFI_REGS && state->row.kind[cie.ra_column] == CFI_RULE_UNDEFINED)) {
         free(state);
         return false;
     }
     rule->base = (uint8_t)base;
-    rule->offset = state->row.cfa_offset;
+    rule->offset = state->row.caller_sp_offset;
     for (reg = 0; reg < CFI_REGS && rule->save_count < UNWIND_MAX_SAVES; reg++) {
         gpr = dwarf_gpr(table->machine, reg);
         if (gpr < 0 || state->row.kind[reg] != CFI_RULE_OFFSET)
             continue;
         rule->saves[rule->save_count].reg = (uint8_t)gpr;
         rule->saves[rule->save_count].base = (uint8_t)base;
-        rule->saves[rule->save_count].offset = state->row.cfa_offset + state->row.value[reg];
+        rule->saves[rule->save_count].offset = state->row.caller_sp_offset + state->row.value[reg];
         rule->save_count++;
     }
     free(state);

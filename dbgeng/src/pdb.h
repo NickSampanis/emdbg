@@ -45,20 +45,34 @@ typedef struct pdb_types {
     uint32_t       pending_cap;
 } pdb_types;
 
+typedef struct pdb_inlinee {
+    uint32_t id;
+    uint32_t file_entry;
+    uint32_t line;
+} pdb_inlinee;
+
 typedef struct pdb_reader {
-    dbg_ctx     *dbg;
-    sym_module  *module;
-    msf_file     msf;
-    sym_builder  builder;
-    uint32_t    *section_rvas;
-    uint32_t     section_count;
-    pdb_stream   names;
-    uint8_t      guid[16];
-    uint32_t     age;
-    uint16_t     machine;
-    uint32_t    *file_cache;
-    uint32_t     file_cache_size;
-    pdb_types    types;
+    dbg_ctx       *dbg;
+    sym_module    *module;
+    msf_file       msf;
+    sym_builder    builder;
+    uint32_t      *section_rvas;
+    uint32_t       section_count;
+    pdb_stream     names;
+    uint8_t        guid[16];
+    uint32_t       age;
+    uint16_t       machine;
+    uint32_t      *file_cache;
+    uint32_t       file_cache_size;
+    const uint8_t *checksums;
+    uint32_t       checksums_size;
+    pdb_inlinee   *inlinees;
+    uint32_t       inlinee_count;
+    pdb_stream     ids;
+    uint32_t       id_first;
+    uint32_t       id_count;
+    uint32_t      *id_offsets;
+    pdb_types      types;
 } pdb_reader;
 
 static inline uint16_t read_u16(IN const uint8_t *bytes)
@@ -78,6 +92,11 @@ bool       pdb_section_rva(IN const pdb_reader *reader, IN uint16_t section, IN 
 uint32_t   pdb_numeric(IN const uint8_t *data, IN uint32_t len, OUT int64_t *value);
 bool       pdb_name(IN const uint8_t *data, IN uint32_t len, OUT const char **text,
                     OUT size_t *text_len);
+uint32_t   pdb_file(IN OUT pdb_reader *reader, IN uint32_t entry);
+bool       pdb_inlinee_start(IN const pdb_reader *reader, IN uint32_t id,
+                             OUT uint32_t *file_entry, OUT uint32_t *line);
+bool       pdb_id_name(IN const pdb_reader *reader, IN uint32_t id, OUT const char **name,
+                       OUT size_t *len);
 
 dbg_status pdb_types_open(IN OUT pdb_reader *reader);
 uint32_t   pdb_type(IN OUT pdb_reader *reader, IN uint32_t index);

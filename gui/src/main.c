@@ -99,7 +99,7 @@ int main(int argc, char **argv)
     app_init(&app);
     if (argc > 1) {                          /* emdbg host:port connects at startup */
         snprintf(connect, sizeof connect, ".connect %s", argv[1]);
-        app_exec(&app, connect);
+        app_exec(&app, NULL, connect);
     }
 
     while (!app.quit) {
@@ -112,6 +112,7 @@ int main(int argc, char **argv)
                 app.quit = true;
         }
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
+            app_tick(&app);
             SDL_Delay(10);
             continue;
         }

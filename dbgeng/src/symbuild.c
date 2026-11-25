@@ -279,6 +279,76 @@ void symbuild_line(IN OUT sym_builder *builder, IN uint64_t start, IN uint64_t e
     entry->file = file;
 }
 
+void symbuild_inline_line(IN OUT sym_builder *builder, IN uint64_t start, IN uint64_t end,
+                          IN uint32_t line, IN uint32_t file, IN uint32_t depth)
+{
+    build_line *entry;
+
+    if (builder->status != DBG_OK || end <= start || !line || !depth ||
+        file >= builder->file_count ||
+        !grow(builder, (void **)&builder->inline_lines, &builder->inline_line_cap,
+              builder->inline_line_count, sizeof *builder->inline_lines))
+        return;
+    entry = &builder->inline_lines[builder->inline_line_count++];
+    entry->line.start = start;
+    entry->line.end = end;
+    entry->line.line = line;
+    entry->line.file = file;
+    entry->depth = depth;
+    if (depth > builder->inline_depth_max)
+        builder->inline_depth_max = depth;
+}
+
+uint32_t symbuild_inline(IN OUT sym_builder *builder, IN const char *name, IN size_t len,
+                         IN uint32_t parent, IN uint32_t depth)
+{
+    build_inline *site;
+
+    if (builder->status != DBG_OK || !depth ||
+        (parent != SYM_NO_INLINE && parent >= builder->inline_count) ||
+        !grow(builder, (void **)&builder->inlines, &builder->inline_cap, builder->inline_count,
+              sizeof *builder->inlines))
+        return SYM_NO_INLINE;
+    site = &builder->inlines[builder->inline_count];
+    memset(site, 0, sizeof *site);
+    site->name = symbuild_string(builder, name, len);
+    site->parent = parent;
+    site->depth = depth;
+    site->call_file = UINT32_MAX;
+    site->call_from_lines = true;
+    site->entry = UINT64_MAX;
+    if (builder->status != DBG_OK)
+        return SYM_NO_INLINE;
+    return builder->inline_count++;
+}
+
+void symbuild_inline_call(IN OUT sym_builder *builder, IN uint32_t site, IN uint32_t file,
+                          IN uint32_t line)
+{
+    if (site >= builder->inline_count)
+        return;
+    builder->inlines[site].call_from_lines = false;
+    builder->inlines[site].call_file = file < builder->file_count && line ? file : UINT32_MAX;
+    builder->inlines[site].call_line = file < builder->file_count ? line : 0;
+}
+
+void symbuild_inline_range(IN OUT sym_builder *builder, IN uint32_t site, IN uint64_t start,
+                           IN uint64_t end)
+{
+    sym_inline_range *range;
+
+    if (builder->status != DBG_OK || site >= builder->inline_count || end <= start ||
+        !grow(builder, (void **)&builder->inline_ranges, &builder->inline_range_cap,
+              builder->inline_range_count, sizeof *builder->inline_ranges))
+        return;
+    range = &builder->inline_ranges[builder->inline_range_count++];
+    range->start = start;
+    range->end = end;
+    range->site = site;
+    if (start < builder->inlines[site].entry)
+        builder->inlines[site].entry = start;
+}
+
 static int compare_build_funcs(IN const void *left, IN const void *right)
 {
     const build_func *left_func;
@@ -320,34 +390,239 @@ static uint32_t merge_funcs(IN OUT sym_builder *builder)
     return count;
 }
 
-static int compare_lines(IN const void *left, IN const void *right)
-{
-    const sym_line *left_line;
-    const sym_line *right_line;
+EM_STATIC_ASSERT(offsetof(sym_line, start) == 0 && offsetof(sym_line, end) == 8 &&
+                 offsetof(sym_inline_range, start) == 0 && offsetof(sym_inline_range, end) == 8,
+                 "spans start with their start and end addresses");
 
-    left_line = left;
-    right_line = right;
-    if (left_line->start == right_line->start)
-        return 0;
-    return left_line->start < right_line->start ? -1 : 1;
+static uint64_t span_start(IN const void *span)
+{
+    uint64_t start;
+
+    memcpy(&start, span, sizeof start);
+    return start;
 }
 
-static void clip_lines(IN OUT sym_builder *builder)
+static uint64_t span_end(IN const void *span)
 {
-    sym_line *lines;
+    uint64_t end;
+
+    memcpy(&end, (const uint8_t *)span + 8, sizeof end);
+    return end;
+}
+
+static void span_set(IN OUT void *span, IN uint64_t start, IN uint64_t end)
+{
+    memcpy(span, &start, sizeof start);
+    memcpy((uint8_t *)span + 8, &end, sizeof end);
+}
+
+static void *span_at(IN const void *spans, IN uint32_t index, IN size_t size)
+{
+    return (uint8_t *)spans + (size_t)index * size;
+}
+
+static int compare_spans(IN const void *left, IN const void *right)
+{
+    if (span_start(left) == span_start(right))
+        return 0;
+    return span_start(left) < span_start(right) ? -1 : 1;
+}
+
+static uint32_t clip_spans(IN OUT void *spans, IN uint32_t span_count, IN size_t size)
+{
+    void    *span;
+    uint32_t count;
+    uint32_t index;
+
+    qsort(spans, span_count, size, compare_spans);
+    count = 0;
+    for (index = 0; index < span_count; index++) {
+        span = span_at(spans, index, size);
+        if (index + 1 < span_count && span_end(span) > span_start(span_at(spans, index + 1, size)))
+            span_set(span, span_start(span), span_start(span_at(spans, index + 1, size)));
+        if (span_end(span) > span_start(span))
+            memmove(span_at(spans, count++, size), span, size);
+    }
+    return count;
+}
+
+static void add_piece(IN OUT void *spans, IN OUT uint32_t *count, IN const void *source,
+                      IN uint64_t start, IN uint64_t end, IN size_t size)
+{
+    void *piece;
+
+    piece = span_at(spans, (*count)++, size);
+    memcpy(piece, source, size);
+    span_set(piece, start, end);
+}
+
+static bool overlay_spans(IN OUT void **base, IN OUT uint32_t *base_count,
+                          IN OUT uint32_t *base_cap, IN OUT void *overlay,
+                          IN uint32_t overlay_count, IN size_t size)
+{
+    const void *outer;
+    const void *inner;
+    void       *merged;
+    uint32_t    merged_count;
+    uint32_t    index;
+    uint32_t    next;
+    uint32_t    cover;
+    uint64_t    piece;
+    size_t      capacity;
+
+    if (!overlay_count)
+        return true;
+    capacity = 2 * ((size_t)*base_count + overlay_count) + 1;
+    if (capacity > UINT32_MAX)
+        return false;
+    merged = malloc(capacity * size);
+    if (!merged)
+        return false;
+    overlay_count = clip_spans(overlay, overlay_count, size);
+    merged_count = 0;
+    next = 0;
+    for (index = 0; index < *base_count; index++) {
+        outer = span_at(*base, index, size);
+        while (next < overlay_count && span_end(span_at(overlay, next, size)) <= span_start(outer))
+            next++;
+        piece = span_start(outer);
+        for (cover = next; cover < overlay_count; cover++) {
+            inner = span_at(overlay, cover, size);
+            if (span_start(inner) >= span_end(outer))
+                break;
+            if (span_start(inner) > piece)
+                add_piece(merged, &merged_count, outer, piece, span_start(inner), size);
+            if (span_end(inner) > piece)
+                piece = span_end(inner);
+        }
+        if (piece < span_end(outer))
+            add_piece(merged, &merged_count, outer, piece, span_end(outer), size);
+    }
+    memcpy(span_at(merged, merged_count, size), overlay, (size_t)overlay_count * size);
+    merged_count += overlay_count;
+    qsort(merged, merged_count, size, compare_spans);
+    free(*base);
+    *base = merged;
+    *base_count = merged_count;
+    *base_cap = (uint32_t)capacity;
+    return true;
+}
+
+static bool overlay_lines(IN OUT sym_builder *builder, IN uint32_t depth)
+{
+    sym_line *overlay;
     uint32_t  count;
     uint32_t  index;
+    bool      done;
 
-    lines = builder->lines;
-    qsort(lines, builder->line_count, sizeof *lines, compare_lines);
     count = 0;
-    for (index = 0; index < builder->line_count; index++) {
-        if (index + 1 < builder->line_count && lines[index].end > lines[index + 1].start)
-            lines[index].end = lines[index + 1].start;
-        if (lines[index].end > lines[index].start)
-            lines[count++] = lines[index];
+    for (index = 0; index < builder->inline_line_count; index++)
+        count += builder->inline_lines[index].depth == depth;
+    if (!count)
+        return true;
+    overlay = malloc((size_t)count * sizeof *overlay);
+    if (!overlay)
+        return false;
+    count = 0;
+    for (index = 0; index < builder->inline_line_count; index++)
+        if (builder->inline_lines[index].depth == depth)
+            overlay[count++] = builder->inline_lines[index].line;
+    done = overlay_spans((void **)&builder->lines, &builder->line_count, &builder->line_cap,
+                         overlay, count, sizeof *overlay);
+    free(overlay);
+    return done;
+}
+
+static bool overlay_inlines(IN OUT sym_builder *builder, IN OUT sym_inline_range **map,
+                            IN OUT uint32_t *map_count, IN OUT uint32_t *map_cap,
+                            IN uint32_t depth)
+{
+    sym_inline_range *overlay;
+    uint32_t          count;
+    uint32_t          index;
+    bool              done;
+
+    count = 0;
+    for (index = 0; index < builder->inline_range_count; index++)
+        count += builder->inlines[builder->inline_ranges[index].site].depth == depth;
+    if (!count)
+        return true;
+    overlay = malloc((size_t)count * sizeof *overlay);
+    if (!overlay)
+        return false;
+    count = 0;
+    for (index = 0; index < builder->inline_range_count; index++)
+        if (builder->inlines[builder->inline_ranges[index].site].depth == depth)
+            overlay[count++] = builder->inline_ranges[index];
+    done = overlay_spans((void **)map, map_count, map_cap, overlay, count, sizeof *overlay);
+    free(overlay);
+    return done;
+}
+
+static const sym_line *line_covering(IN const sym_builder *builder, IN uint64_t addr)
+{
+    uint32_t low;
+    uint32_t high;
+    uint32_t middle;
+
+    low = 0;
+    high = builder->line_count;
+    while (low < high) {
+        middle = low + (high - low) / 2;
+        if (builder->lines[middle].start <= addr)
+            low = middle + 1;
+        else
+            high = middle;
     }
-    builder->line_count = count;
+    if (low == 0 || addr >= builder->lines[low - 1].end)
+        return NULL;
+    return &builder->lines[low - 1];
+}
+
+static void calls_from_lines(IN OUT sym_builder *builder, IN uint32_t depth)
+{
+    build_inline   *site;
+    const sym_line *line;
+    uint32_t        index;
+
+    for (index = 0; index < builder->inline_count; index++) {
+        site = &builder->inlines[index];
+        if (site->depth != depth || !site->call_from_lines || site->entry == UINT64_MAX)
+            continue;
+        line = line_covering(builder, site->entry);
+        if (!line)
+            continue;
+        site->call_file = line->file;
+        site->call_line = line->line;
+    }
+}
+
+static bool finish_lines(IN OUT sym_builder *builder, OUT sym_inline_range **map,
+                         OUT uint32_t *map_count)
+{
+    uint32_t map_cap;
+    uint32_t depth;
+    uint32_t depth_max;
+    uint32_t index;
+
+    *map = NULL;
+    *map_count = 0;
+    map_cap = 0;
+    builder->line_count = clip_spans(builder->lines, builder->line_count, sizeof *builder->lines);
+    depth_max = builder->inline_depth_max;
+    for (index = 0; index < builder->inline_count; index++)
+        if (builder->inlines[index].depth > depth_max)
+            depth_max = builder->inlines[index].depth;
+    for (depth = 1; depth <= depth_max; depth++) {
+        calls_from_lines(builder, depth);
+        if (!overlay_lines(builder, depth) ||
+            !overlay_inlines(builder, map, map_count, &map_cap, depth)) {
+            free(*map);
+            *map = NULL;
+            return false;
+        }
+    }
+    return true;
 }
 
 static dbg_status finish_types(IN sym_builder *builder, IN OUT sym_module *module)
@@ -408,6 +683,7 @@ static sym_var *convert_vars(IN const sym_builder *builder, IN const build_var *
         out[index].loc_count = vars[index].loc_count;
         out[index].scope_start = vars[index].scope_start;
         out[index].scope_end = vars[index].scope_end;
+        out[index].owner = vars[index].owner;
     }
     return out;
 }
@@ -426,11 +702,29 @@ static dbg_status finish_vars(IN OUT sym_builder *builder, IN OUT sym_module *mo
     return DBG_OK;
 }
 
+static void finish_inlines(IN const sym_builder *builder, IN OUT sym_module *module)
+{
+    const build_inline *site;
+    uint32_t            index;
+
+    for (index = 0; index < builder->inline_count; index++) {
+        site = &builder->inlines[index];
+        module->inlines[index].name = module->strings + site->name;
+        module->inlines[index].parent = site->parent;
+        module->inlines[index].call_file = site->call_file;
+        module->inlines[index].call_line = site->call_file == UINT32_MAX ? 0 : site->call_line;
+        module->inlines[index].entry = site->entry;
+    }
+    module->inline_count = builder->inline_count;
+}
+
 dbg_status symbuild_finish(IN OUT sym_builder *builder)
 {
-    sym_module *module;
-    uint32_t    count;
-    uint32_t    index;
+    sym_module       *module;
+    sym_inline_range *map;
+    uint32_t          map_count;
+    uint32_t          count;
+    uint32_t          index;
 
     module = builder->module;
     if (builder->status != DBG_OK) {
@@ -438,10 +732,17 @@ dbg_status symbuild_finish(IN OUT sym_builder *builder)
         return builder->status;
     }
     count = merge_funcs(builder);
-    clip_lines(builder);
+    if (!finish_lines(builder, &map, &map_count)) {
+        symbuild_free(builder);
+        return DBG_E_NOMEM;
+    }
     module->funcs = calloc(count ? count : 1, sizeof *module->funcs);
     module->files = calloc(builder->file_count ? builder->file_count : 1, sizeof *module->files);
-    if (!module->funcs || !module->files) {
+    module->inlines = calloc(builder->inline_count ? builder->inline_count : 1,
+                             sizeof *module->inlines);
+    module->inline_ranges = map;
+    module->inline_range_count = map_count;
+    if (!module->funcs || !module->files || !module->inlines) {
         symbuild_free(builder);
         return DBG_E_NOMEM;
     }
@@ -455,6 +756,7 @@ dbg_status symbuild_finish(IN OUT sym_builder *builder)
         module->funcs[index].var_count = builder->funcs[index].var_count;
     }
     module->pub.function_count = count;
+    finish_inlines(builder, module);
     if (finish_types(builder, module) != DBG_OK || finish_vars(builder, module) != DBG_OK) {
         symbuild_free(builder);
         return DBG_E_NOMEM;
@@ -487,6 +789,9 @@ void symbuild_free(IN OUT sym_builder *builder)
     free(builder->funcs);
     free(builder->files);
     free(builder->lines);
+    free(builder->inline_lines);
+    free(builder->inlines);
+    free(builder->inline_ranges);
     free(builder->types);
     free(builder->members);
     free(builder->enums);
@@ -502,6 +807,9 @@ void symbuild_free(IN OUT sym_builder *builder)
     builder->funcs = NULL;
     builder->files = NULL;
     builder->lines = NULL;
+    builder->inline_lines = NULL;
+    builder->inlines = NULL;
+    builder->inline_ranges = NULL;
     builder->types = NULL;
     builder->members = NULL;
     builder->enums = NULL;

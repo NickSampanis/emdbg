@@ -10,6 +10,11 @@
 
 #define PDB_STREAM_INFO      1u
 #define PDB_STREAM_DBI       3u
+#define PDB_STREAM_IPI       4u
+#define IPI_HEADER_MIN       56u
+#define IPI_FIRST_ID         0x1000u
+#define LF_FUNC_ID           0x1601u
+#define LF_MFUNC_ID          0x1602u
 #define PDB_NO_STREAM        0xffffu
 
 #define DBI_HEADER_SIZE      64u
@@ -22,6 +27,8 @@
 #define DEBUG_S_IGNORE       0x80000000u
 #define DEBUG_S_LINES        0xf2u
 #define DEBUG_S_FILECHKSMS   0xf4u
+#define DEBUG_S_INLINEELINES 0xf6u
+#define INLINEE_EXTRA_FILES  1u
 #define CV_LINES_COLUMNS     0x0001u
 #define CV_LINE_HIDDEN_1     0xfeefeeu
 #define CV_LINE_HIDDEN_2     0xf00f00u
@@ -275,6 +282,66 @@ static const char *name_at(IN const pdb_reader *reader, IN uint32_t offset, OUT 
     return string_in(&reader->names, offset, 12, len);
 }
 
+static dbg_status read_ids(IN OUT pdb_reader *reader)
+{
+    uint32_t   header_size;
+    uint32_t   record_bytes;
+    uint32_t   offset;
+    uint32_t   end;
+    uint32_t   slot;
+    uint16_t   length;
+    dbg_status status;
+
+    if (reader->msf.stream_count <= PDB_STREAM_IPI)
+        return DBG_OK;
+    status = pdb_stream_read(reader, PDB_STREAM_IPI, &reader->ids);
+    if (status != DBG_OK)
+        return status;
+    if (reader->ids.size < IPI_HEADER_MIN)
+        return DBG_OK;
+    header_size = read_u32(reader->ids.data + 4);
+    reader->id_first = read_u32(reader->ids.data + 8);
+    end = read_u32(reader->ids.data + 12);
+    record_bytes = read_u32(reader->ids.data + 16);
+    if (reader->id_first < IPI_FIRST_ID || end < reader->id_first ||
+        header_size < IPI_HEADER_MIN || header_size > reader->ids.size ||
+        record_bytes > reader->ids.size - header_size)
+        return DBG_OK;
+    reader->id_offsets = malloc((end - reader->id_first ? end - reader->id_first : 1) *
+                                sizeof *reader->id_offsets);
+    if (!reader->id_offsets)
+        return DBG_E_NOMEM;
+    offset = header_size;
+    end = end - reader->id_first;
+    record_bytes += header_size;
+    for (slot = 0; slot < end && offset + 4 <= record_bytes; slot++) {
+        length = read_u16(reader->ids.data + offset);
+        if (length < 2 || length > record_bytes - offset - 2)
+            break;
+        reader->id_offsets[slot] = offset;
+        offset += length + 2u;
+    }
+    reader->id_count = slot;
+    return DBG_OK;
+}
+
+bool pdb_id_name(IN const pdb_reader *reader, IN uint32_t id, OUT const char **name,
+                 OUT size_t *len)
+{
+    const uint8_t *record;
+    uint16_t       length;
+    uint16_t       kind;
+
+    if (id < reader->id_first || id - reader->id_first >= reader->id_count)
+        return false;
+    record = reader->ids.data + reader->id_offsets[id - reader->id_first];
+    length = read_u16(record);
+    kind = read_u16(record + 2);
+    if ((kind != LF_FUNC_ID && kind != LF_MFUNC_ID) || length < 2 + 8)
+        return false;
+    return pdb_name(record + 12, length - 10u, name, len) && *len;
+}
+
 bool pdb_section_rva(IN const pdb_reader *reader, IN uint16_t section, IN uint32_t offset,
                      OUT uint64_t *rva)
 {
@@ -314,18 +381,17 @@ static dbg_status read_sections(IN OUT pdb_reader *reader, IN uint16_t stream_in
     return DBG_OK;
 }
 
-static uint32_t checksum_file(IN OUT pdb_reader *reader, IN const uint8_t *checksums,
-                              IN uint32_t size, IN uint32_t entry)
+uint32_t pdb_file(IN OUT pdb_reader *reader, IN uint32_t entry)
 {
     const char *path;
     size_t      len;
 
-    if (entry + 6 > size)
+    if (!reader->checksums || entry > reader->checksums_size || reader->checksums_size - entry < 6)
         return UINT32_MAX;
     if (reader->file_cache && entry / 4 < reader->file_cache_size &&
         reader->file_cache[entry / 4] != UINT32_MAX)
         return reader->file_cache[entry / 4];
-    path = name_at(reader, read_u32(checksums + entry), &len);
+    path = name_at(reader, read_u32(reader->checksums + entry), &len);
     if (!path)
         return UINT32_MAX;
     if (reader->file_cache && entry / 4 < reader->file_cache_size)
@@ -335,8 +401,7 @@ static uint32_t checksum_file(IN OUT pdb_reader *reader, IN const uint8_t *check
     return reader->file_cache[entry / 4];
 }
 
-static void read_line_block(IN OUT pdb_reader *reader, IN const uint8_t *lines, IN uint32_t size,
-                            IN const uint8_t *checksums, IN uint32_t checksums_size)
+static void read_line_block(IN OUT pdb_reader *reader, IN const uint8_t *lines, IN uint32_t size)
 {
     const uint8_t *block;
     uint64_t       base_rva;
@@ -364,7 +429,7 @@ static void read_line_block(IN OUT pdb_reader *reader, IN const uint8_t *lines, 
         if (block_size < 12 || block_size > size - offset ||
             (uint64_t)count * entry_size > block_size - 12)
             return;
-        file = checksum_file(reader, checksums, checksums_size, read_u32(block));
+        file = pdb_file(reader, read_u32(block));
         if (file == UINT32_MAX)
             continue;
         for (index = 0; index < count; index++) {
@@ -380,44 +445,129 @@ static void read_line_block(IN OUT pdb_reader *reader, IN const uint8_t *lines, 
     }
 }
 
-static void read_c13(IN OUT pdb_reader *reader, IN const uint8_t *data, IN uint32_t size)
+static int compare_inlinees(IN const void *left, IN const void *right)
 {
-    const uint8_t *checksums;
-    uint32_t       checksums_size;
-    uint32_t       offset;
-    uint32_t       kind;
-    uint32_t       length;
+    const pdb_inlinee *left_inlinee;
+    const pdb_inlinee *right_inlinee;
 
-    checksums = NULL;
-    checksums_size = 0;
+    left_inlinee = left;
+    right_inlinee = right;
+    if (left_inlinee->id == right_inlinee->id)
+        return 0;
+    return left_inlinee->id < right_inlinee->id ? -1 : 1;
+}
+
+static void read_inlinees(IN OUT pdb_reader *reader, IN const uint8_t *table, IN uint32_t size)
+{
+    pdb_inlinee *grown;
+    uint32_t     signature;
+    uint32_t     offset;
+    uint32_t     entry_size;
+    uint32_t     count;
+
+    if (size < 4)
+        return;
+    signature = read_u32(table);
+    count = 0;
+    for (offset = 4; offset + 12 <= size; offset += entry_size) {
+        entry_size = 12;
+        if (signature == INLINEE_EXTRA_FILES) {
+            if (offset + 16 > size || read_u32(table + offset + 12) > (size - offset - 16) / 4)
+                break;
+            entry_size = 16 + read_u32(table + offset + 12) * 4;
+        }
+        count++;
+    }
+    if (!count)
+        return;
+    grown = realloc(reader->inlinees, ((size_t)reader->inlinee_count + count) * sizeof *grown);
+    if (!grown)
+        return;
+    reader->inlinees = grown;
+    for (offset = 4; count; count--, offset += entry_size) {
+        entry_size = signature == INLINEE_EXTRA_FILES ? 16 + read_u32(table + offset + 12) * 4 : 12;
+        reader->inlinees[reader->inlinee_count].id = read_u32(table + offset);
+        reader->inlinees[reader->inlinee_count].file_entry = read_u32(table + offset + 4);
+        reader->inlinees[reader->inlinee_count].line = read_u32(table + offset + 8);
+        reader->inlinee_count++;
+    }
+}
+
+bool pdb_inlinee_start(IN const pdb_reader *reader, IN uint32_t id, OUT uint32_t *file_entry,
+                       OUT uint32_t *line)
+{
+    pdb_inlinee        key;
+    const pdb_inlinee *found;
+
+    key.id = id;
+    found = reader->inlinee_count ? bsearch(&key, reader->inlinees, reader->inlinee_count,
+                                            sizeof *reader->inlinees, compare_inlinees)
+                                  : NULL;
+    if (!found)
+        return false;
+    *file_entry = found->file_entry;
+    *line = found->line;
+    return true;
+}
+
+static void open_c13(IN OUT pdb_reader *reader, IN const uint8_t *data, IN uint32_t size)
+{
+    uint32_t offset;
+    uint32_t kind;
+    uint32_t length;
+
     for (offset = 0; offset + 8 <= size; offset += 8 + ((length + 3) & ~3u)) {
         kind = read_u32(data + offset) & ~DEBUG_S_IGNORE;
         length = read_u32(data + offset + 4);
         if (length > size - offset - 8)
-            return;
+            break;
         if (kind == DEBUG_S_FILECHKSMS) {
-            checksums = data + offset + 8;
-            checksums_size = length;
+            reader->checksums = data + offset + 8;
+            reader->checksums_size = length;
+        } else if (kind == DEBUG_S_INLINEELINES) {
+            read_inlinees(reader, data + offset + 8, length);
         }
     }
-    if (!checksums)
+    if (reader->inlinee_count)
+        qsort(reader->inlinees, reader->inlinee_count, sizeof *reader->inlinees,
+              compare_inlinees);
+    if (!reader->checksums)
         return;
-    reader->file_cache_size = checksums_size / 4 + 1;
+    reader->file_cache_size = reader->checksums_size / 4 + 1;
     reader->file_cache = malloc((size_t)reader->file_cache_size * sizeof *reader->file_cache);
     if (reader->file_cache)
         memset(reader->file_cache, 0xff,
                (size_t)reader->file_cache_size * sizeof *reader->file_cache);
+}
+
+static void read_c13_lines(IN OUT pdb_reader *reader, IN const uint8_t *data, IN uint32_t size)
+{
+    uint32_t offset;
+    uint32_t kind;
+    uint32_t length;
+
+    if (!reader->checksums)
+        return;
     for (offset = 0; offset + 8 <= size; offset += 8 + ((length + 3) & ~3u)) {
         kind = read_u32(data + offset) & ~DEBUG_S_IGNORE;
         length = read_u32(data + offset + 4);
         if (length > size - offset - 8)
             break;
         if (kind == DEBUG_S_LINES)
-            read_line_block(reader, data + offset + 8, length, checksums, checksums_size);
+            read_line_block(reader, data + offset + 8, length);
     }
+}
+
+static void close_c13(IN OUT pdb_reader *reader)
+{
     free(reader->file_cache);
+    free(reader->inlinees);
     reader->file_cache = NULL;
     reader->file_cache_size = 0;
+    reader->checksums = NULL;
+    reader->checksums_size = 0;
+    reader->inlinees = NULL;
+    reader->inlinee_count = 0;
 }
 
 static dbg_status read_module(IN OUT pdb_reader *reader, IN const uint8_t *info)
@@ -443,9 +593,11 @@ static dbg_status read_module(IN OUT pdb_reader *reader, IN const uint8_t *info)
         free(stream.data);
         return DBG_OK;
     }
+    open_c13(reader, stream.data + symbols_size + c11_size, c13_size);
     if (symbols_size >= 4 && read_u32(stream.data) == CV_SIGNATURE_C13)
         pdb_module_symbols(reader, stream.data + 4, symbols_size - 4);
-    read_c13(reader, stream.data + symbols_size + c11_size, c13_size);
+    read_c13_lines(reader, stream.data + symbols_size + c11_size, c13_size);
+    close_c13(reader);
     free(stream.data);
     return reader->builder.status;
 }
@@ -569,6 +721,8 @@ dbg_status pdb_parse(IN dbg_ctx *dbg, IN OUT sym_module *module, IN const uint8_
     if (status == DBG_OK)
         status = pdb_types_open(&reader);
     if (status == DBG_OK)
+        status = read_ids(&reader);
+    if (status == DBG_OK)
         status = read_dbi(&reader);
     if (status == DBG_OK)
         pdb_types_finish(&reader);
@@ -585,6 +739,8 @@ dbg_status pdb_parse(IN dbg_ctx *dbg, IN OUT sym_module *module, IN const uint8_
     }
     msf_close(&reader.msf);
     free(reader.names.data);
+    free(reader.ids.data);
+    free(reader.id_offsets);
     free(reader.section_rvas);
     pdb_types_close(&reader);
     return status;

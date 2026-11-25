@@ -32,6 +32,14 @@ typedef struct image_search {
     const char         *dir;
 } image_search;
 
+typedef struct ids_search {
+    const char *dir;
+    uint64_t    fingerprint;
+    char       *path;
+    size_t      cap;
+    bool        found;
+} ids_search;
+
 typedef struct linked_search {
     dbg_ctx    *dbg;
     const char *dir;
@@ -111,6 +119,33 @@ static void add_match(IN OUT find_state *state, IN const char *path, IN const im
     match->aligned = !found->alignment || match->base % found->alignment == 0;
 }
 
+static int match_debug_sibling(IN OUT find_state *state, IN OUT char *path,
+                               IN OUT image_match *found, IN int hits)
+{
+    image_match debug_found[FIND_FILE_MATCHES];
+    char        debug_path[DBG_FIND_PATH];
+    uint8_t    *data;
+    size_t      size;
+    size_t      stem_len;
+    int         debug_hits;
+
+    size = 0;
+    stem_len = strlen(path) - strlen(".elf");
+    if (snprintf(debug_path, sizeof debug_path, "%.*s.debug", (int)stem_len, path) >=
+        (int)sizeof debug_path)
+        return hits;
+    data = sym_read_file(debug_path, &size);
+    if (!data)
+        return hits;
+    debug_hits = image_match_bytes(data, size, state->pattern, debug_found, FIND_FILE_MATCHES);
+    free(data);
+    if (debug_hits <= 0)
+        return debug_hits < 0 ? debug_hits : hits;
+    memcpy(found, debug_found, (size_t)debug_hits * sizeof *found);
+    snprintf(path, DBG_FIND_PATH, "%s", debug_path);
+    return debug_hits;
+}
+
 static void search_file(IN OUT void *user, IN const char *name)
 {
     find_state *state;
@@ -133,6 +168,8 @@ static void search_file(IN OUT void *user, IN const char *name)
     state->files++;
     hits = image_match_bytes(data, size, state->pattern, found, FIND_FILE_MATCHES);
     free(data);
+    if (hits > 0 && has_extension(name, ".elf"))
+        hits = match_debug_sibling(state, path, found, hits);
     if (hits < 0) {
         state->status = DBG_E_NOMEM;
         return;
@@ -376,7 +413,7 @@ bool image_pdb_id(IN OUT dbg_ctx *dbg, IN uint64_t base, OUT uint8_t *guid, OUT 
     uint32_t     size;
 
     done = 0;
-    if (dbg->state != DBG_STATE_STOPPED || !dbg_regs(dbg))
+    if (!dbg_cpu_stopped(dbg, dbg->cpu) || !dbg_regs(dbg))
         return false;
     space = paging_enabled(dbg) ? EM_SPACE_VIRT : EM_SPACE_PHYS;
     if (read_failed(dbg_read_mem(dbg, space, base, data, sizeof data, &done)) || done < 4 ||
@@ -437,6 +474,44 @@ static void match_file(IN OUT void *user, IN const char *name)
     snprintf(search->out->file, sizeof search->out->file, "%s", path);
 }
 
+static void match_ids(IN OUT void *user, IN const char *name)
+{
+    ids_search *search;
+    char        path[DBG_FIND_PATH];
+    uint64_t    fingerprint;
+
+    search = user;
+    if (search->found || !has_extension(name, ".ids"))
+        return;
+    if (snprintf(path, sizeof path, "%s/%s", search->dir, name) >= (int)sizeof path)
+        return;
+    if (!ids_file_fingerprint(path, &fingerprint) || fingerprint != search->fingerprint)
+        return;
+    snprintf(search->path, search->cap, "%s", path);
+    search->found = true;
+}
+
+bool image_find_ids(IN dbg_ctx *dbg, IN uint64_t fingerprint, OUT char *path, IN size_t cap)
+{
+    ids_search search;
+    char       dir_text[DBG_FIND_PATH];
+
+    memset(&search, 0, sizeof search);
+    search.dir = dir_text;
+    search.fingerprint = fingerprint;
+    search.path = path;
+    search.cap = cap;
+    if (cap)
+        path[0] = '\0';
+    if (!fingerprint || !cap)
+        return false;
+    if (*dbg_get_sym_path(dbg))
+        walk_dirs(dbg, dbg_get_sym_path(dbg), dir_text, match_ids, &search);
+    if (!search.found && *dbg_get_exe_path(dbg))
+        walk_dirs(dbg, dbg_get_exe_path(dbg), dir_text, match_ids, &search);
+    return search.found;
+}
+
 static bool try_header(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t header_addr,
                        IN uint64_t addr, IN bool identify, IN OUT dbg_image *image)
 {
@@ -456,6 +531,7 @@ static bool try_header(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t header
     image->base = header_addr - header.base_delta;
     image->bias = image->base - header.link_base;
     image->size = header.size;
+    image->fingerprint = header.fingerprint;
     image->contains = addr >= image->base && addr - image->base < image->size;
     if (!image->contains || !identify)
         return true;
@@ -463,7 +539,10 @@ static bool try_header(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t header
         read_build_id(dbg, space, &header, image);
     else
         read_debug_name(dbg, space, &header, image);
-    if (!image->name[0]) {
+    if (image_find_ids(dbg, header.fingerprint, image->file, sizeof image->file)) {
+        image->ids_match = true;
+        module_name_from(image->file, image->name, sizeof image->name);
+    } else if (!image->name[0]) {
         search.header = &header;
         search.out = image;
         search.dir = dir_text;
@@ -654,6 +733,20 @@ dbg_status dbg_find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_image *
     if (status == DBG_OK && (image->format == DBG_IMAGE_NONE || !image->contains))
         find_linked_elf(dbg, addr, image);
     return status;
+}
+
+bool image_fingerprint(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT uint64_t *fingerprint)
+{
+    dbg_image image;
+
+    *fingerprint = 0;
+    if (!dbg_cpu_stopped(dbg, dbg->cpu) || !dbg_regs(dbg))
+        return false;
+    if (walk_image(dbg, addr, false, &image) != DBG_OK || image.format == DBG_IMAGE_NONE ||
+        !image.contains)
+        return false;
+    *fingerprint = image.fingerprint;
+    return true;
 }
 
 bool image_locate(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT uint64_t *base)

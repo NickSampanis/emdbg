@@ -30,12 +30,26 @@ Addresses are RVAs (offsets from the image base). Type index 0 means "unknown".
     LOC   u8 kind, u8 reserved, u16 reserved, u32 reg, i64 offset, u64 start, u64 end
     CFA   u64 start, u32 reg, u32 reserved, i64 offset    CFA = reg + offset from start on,
           until the rule with the next higher start (this script writes them sorted)
+    SPAN  u64 start, u64 end                              ELF only: the executable sections.
+          The load address is then the ELF load bias and the module covers
+          [bias + start, bias + end), like an ELF loaded directly. Without SPAN
+          the module covers [base, base + module_size).
+    IDNT  u8 format, u8 id_len, u16 reserved, u32 age, u64 fingerprint, u8 id[32]
+          One record naming the image the symbols were made from, so the debugger
+          can match the .ids to an image in memory whatever the file is called.
+          format: 1 PE, 2 TE, 3 ELF. fingerprint: FNV-1a over the entry point and
+          section table (PE, TE) or the ELF and program headers, the same hash
+          dbgeng computes from the header in memory. id: the CodeView RSDS GUID
+          (PE, age is the RSDS age) or the GNU build-id (ELF). Absent when the
+          header could not be read.
 
 The CFA (canonical frame address) is the stack pointer before the call that
 entered the function, the same as in DWARF call frame information.
 """
 
+import hashlib
 import os
+import re
 import struct
 import sys
 
@@ -46,6 +60,7 @@ import ida_hexrays
 import ida_ida
 import ida_lines
 import ida_nalt
+import ida_segment
 import ida_typeinf
 import idaapi
 import idautils
@@ -73,7 +88,30 @@ RECORDS = {
     b"GVAR": "<IIIIIIQQ",
     b"LOC ": "<BBHIqQQ",
     b"CFA ": "<QIIq",
+    b"SPAN": "<QQ",
+    b"IDNT": "<BBHIQ32s",
 }
+
+U64_MASK = (1 << 64) - 1
+
+IMAGE_PE, IMAGE_TE, IMAGE_ELF = 1, 2, 3
+HEADER_READ = 0x1000
+ID_SIZE = 32
+FNV_OFFSET = 0xcbf29ce484222325
+FNV_PRIME = 0x100000001b3
+
+
+def fit_record(layout, record):
+    """64-bit fields as two's complement: IDA hands some signed values (sval_t, e.g.
+    stack offsets) back as unsigned, and an address below the base is negative."""
+    fitted = []
+    for code, value in zip(re.findall(r"\d*[A-Za-z]", layout), record):
+        if code in "qQ":
+            value &= U64_MASK
+            if code == "q" and value >= 1 << 63:
+                value -= 1 << 64
+        fitted.append(value)
+    return fitted
 
 
 def line_of_address(cfunc, address):
@@ -91,6 +129,244 @@ def decompile(func_ea):
         return ida_hexrays.decompile(func_ea)
     except ida_hexrays.DecompilationFailure:
         return None
+
+
+def code_span(base):
+    """ELF only: [start, end) of the executable segments, the range dbgeng gives an ELF
+    it loads directly. A linked ELF gets image base 0, so module_size runs to the
+    highest address and cannot place the module."""
+    if ida_ida.inf_get_filetype() != ida_ida.f_ELF:
+        return []
+    start, end = None, None
+    for segment_ea in idautils.Segments():
+        segment = ida_segment.getseg(segment_ea)
+        executable = segment.perm & ida_segment.SEGPERM_EXEC if segment.perm else \
+            segment.type == ida_segment.SEG_CODE
+        if not executable:
+            continue
+        start = segment.start_ea if start is None else min(start, segment.start_ea)
+        end = segment.end_ea if end is None else max(end, segment.end_ea)
+    if start is None:
+        return []
+    return [(start - base, end - base)]
+
+
+def u16(data, offset):
+    return struct.unpack_from("<H", data, offset)[0]
+
+
+def u32(data, offset):
+    return struct.unpack_from("<I", data, offset)[0]
+
+
+def u64(data, offset):
+    return struct.unpack_from("<Q", data, offset)[0]
+
+
+def fnv(hash_value, data):
+    for byte in bytearray(data):
+        hash_value = ((hash_value ^ byte) * FNV_PRIME) & U64_MASK
+    return hash_value
+
+
+def align4(value):
+    return (value + 3) & ~3
+
+
+class FileImage:
+    def __init__(self, data):
+        self.data = data
+
+    def header(self):
+        return self.data[:HEADER_READ]
+
+    def read(self, rva, file_offset, size):
+        if file_offset is None:
+            return b""
+        return self.data[file_offset:file_offset + size]
+
+
+class DatabaseImage:
+    def __init__(self, base):
+        self.base = base
+
+    def header(self):
+        if not ida_bytes.is_loaded(self.base):
+            return b""
+        return ida_bytes.get_bytes(self.base, HEADER_READ) or b""
+
+    def read(self, rva, file_offset, size):
+        if not ida_bytes.is_loaded(self.base + rva):
+            return b""
+        return ida_bytes.get_bytes(self.base + rva, size) or b""
+
+
+def input_file_image():
+    path = ida_nalt.get_input_file_path()
+    if not path or not os.path.isfile(path):
+        return None
+    with open(path, "rb") as image_file:
+        data = image_file.read()
+    expected = None
+    if hasattr(ida_nalt, "retrieve_input_file_sha256"):
+        expected = ida_nalt.retrieve_input_file_sha256()
+        actual = hashlib.sha256(data).digest()
+    if not expected:
+        expected = ida_nalt.retrieve_input_file_md5()
+        actual = hashlib.md5(data).digest()
+    if expected and bytes(expected) != actual:
+        print("%s changed since the database was made, reading the header from the database"
+              % path)
+        return None
+    return FileImage(data)
+
+
+def codeview_id(image, entries):
+    for position in range(0, len(entries) - 27, 28):
+        if u32(entries, position + 12) != 2:
+            continue
+        size = u32(entries, position + 16)
+        record = image.read(u32(entries, position + 20), u32(entries, position + 24), size)
+        if len(record) >= 24 and record[:4] == b"RSDS":
+            return bytes(record[4:20]), u32(record, 20)
+        break
+    return b"", 0
+
+
+def pe_file_offset(header, section_table, section_count, rva):
+    for index in range(section_count):
+        virtual_size, address, raw_size, raw_offset = struct.unpack_from(
+            "<IIII", header, section_table + index * 40 + 8)
+        if address <= rva < address + max(virtual_size, raw_size) and rva - address < raw_size:
+            return raw_offset + rva - address
+    return None
+
+
+def pe_identity(image, header):
+    if len(header) < 0x40 or header[:2] != b"MZ":
+        return None
+    pe_offset = u32(header, 0x3c)
+    if pe_offset > len(header) - 24 or header[pe_offset:pe_offset + 4] != b"PE\0\0":
+        return None
+    section_count = u16(header, pe_offset + 6)
+    optional_size = u16(header, pe_offset + 20)
+    optional = pe_offset + 24
+    section_table = optional + optional_size
+    if optional_size < 96 or section_table > len(header) or \
+            section_count * 40 > len(header) - section_table:
+        return None
+    magic = u16(header, optional)
+    if magic == 0x10b:
+        count_at, directory_at = 92, 96
+    elif magic == 0x20b:
+        count_at, directory_at = 108, 112
+    else:
+        return None
+    if not u32(header, optional + 56):
+        return None
+    fingerprint = fnv(fnv(FNV_OFFSET, header[optional + 16:optional + 20]),
+                      header[section_table:section_table + section_count * 40])
+    guid, age = b"", 0
+    if optional_size >= directory_at + 7 * 8 and u32(header, optional + count_at) > 6:
+        debug_rva = u32(header, optional + directory_at + 48)
+        debug_size = u32(header, optional + directory_at + 52)
+        if debug_rva and debug_size:
+            entries = image.read(debug_rva,
+                                 pe_file_offset(header, section_table, section_count, debug_rva),
+                                 debug_size)
+            guid, age = codeview_id(image, entries)
+    return IMAGE_PE, fingerprint, guid, age
+
+
+def te_identity(image, header):
+    if len(header) < 40 or header[:2] != b"VZ":
+        return None
+    section_count = header[4]
+    stripped = u16(header, 6)
+    if section_count == 0 or section_count > 32 or stripped < 40 or \
+            40 + section_count * 40 > len(header):
+        return None
+    base_delta = stripped - 40
+    end = max(u32(header, 40 + index * 40 + 12) + u32(header, 40 + index * 40 + 8)
+              for index in range(section_count))
+    if end <= base_delta:
+        return None
+    fingerprint = fnv(fnv(FNV_OFFSET, header[8:12]), header[40:40 + section_count * 40])
+    guid, age = b"", 0
+    debug_rva = u32(header, 32)
+    debug_size = u32(header, 36)
+    if debug_rva > base_delta and debug_size:
+        guid, age = codeview_id(image, image.read(debug_rva, debug_rva - base_delta, debug_size))
+    return IMAGE_TE, fingerprint, guid, age
+
+
+def gnu_build_id(notes):
+    position = 0
+    while position + 12 <= len(notes):
+        name_size, desc_size, kind = struct.unpack_from("<III", notes, position)
+        name_at = position + 12
+        desc_at = name_at + align4(name_size)
+        following = desc_at + align4(desc_size)
+        if following > len(notes):
+            break
+        if kind == 3 and name_size == 4 and notes[name_at:name_at + 4] == b"GNU\0":
+            return bytes(notes[desc_at:desc_at + desc_size])
+        position = following
+    return b""
+
+
+def elf_identity(image, header):
+    if len(header) < 52 or header[:4] != b"\x7fELF" or header[5] != 1 or header[4] not in (1, 2):
+        return None
+    wide = header[4] == 2
+    if u16(header, 16) not in (2, 3) or (wide and len(header) < 64):
+        return None
+    program_offset = u64(header, 32) if wide else u32(header, 28)
+    header_size, entry_size, count = struct.unpack_from("<HHH", header, 52 if wide else 40)
+    if entry_size < (56 if wide else 32) or count == 0 or header_size > len(header) or \
+            program_offset > len(header) or count * entry_size > len(header) - program_offset:
+        return None
+    first_vaddr, first_offset, end = None, None, 0
+    notes = []
+    for index in range(count):
+        entry = program_offset + index * entry_size
+        kind = u32(header, entry)
+        if wide:
+            offset, vaddr, _, file_size, memory_size = struct.unpack_from("<QQQQQ", header,
+                                                                          entry + 8)
+        else:
+            offset, vaddr, _, file_size, memory_size = struct.unpack_from("<IIIII", header,
+                                                                          entry + 4)
+        if kind == 1:
+            if first_vaddr is None or vaddr < first_vaddr:
+                first_vaddr, first_offset = vaddr, offset
+            end = max(end, vaddr + memory_size)
+        elif kind == 4 and len(notes) < 4:
+            notes.append((vaddr, offset, file_size))
+    if first_vaddr is None or first_offset != 0 or end <= first_vaddr:
+        return None
+    fingerprint = fnv(fnv(FNV_OFFSET, header[:header_size]),
+                      header[program_offset:program_offset + count * entry_size])
+    build_id = b""
+    for vaddr, offset, size in notes:
+        build_id = gnu_build_id(image.read(vaddr - first_vaddr, offset, size))
+        if build_id:
+            break
+    return IMAGE_ELF, fingerprint, build_id, 0
+
+
+def image_identity(base):
+    for image in (input_file_image(), DatabaseImage(base)):
+        if image is None:
+            continue
+        header = image.header()
+        for parse in (pe_identity, te_identity, elf_identity):
+            identity = parse(image, header)
+            if identity:
+                image_format, fingerprint, image_id, age = identity
+                image_id = image_id[:ID_SIZE]
+                return [(image_format, len(image_id), 0, age, fingerprint, image_id)]
+    return []
 
 
 def output_directory():
@@ -319,7 +595,8 @@ class Symbols:
         sections = [(b"STRS", 1, bytes(self.strings))]
         for tag, layout in RECORDS.items():
             records = self.sections[tag]
-            data = b"".join(struct.pack(layout, *record) for record in records)
+            data = b"".join(struct.pack(layout, *fit_record(layout, record))
+                            for record in records)
             sections.append((tag, struct.calcsize(layout), data))
         header_size = struct.calcsize("<4sIIIQ")
         entry_size = struct.calcsize("<4sIQQ")
@@ -372,11 +649,18 @@ def export():
                                               func_type, first_var, var_count,
                                               first_cfa, cfa_count))
     symbols.globals()
+    symbols.sections[b"SPAN"] = code_span(base)
+    symbols.sections[b"IDNT"] = image_identity(base)
     symbols.write(ids_path, ida_ida.inf_get_max_ea() - base)
 
-    print("%d functions, %d types, %d locals, %d globals -> %s, %s" % (
+    if symbols.sections[b"IDNT"]:
+        identity = "fingerprint %016x" % symbols.sections[b"IDNT"][0][4]
+    else:
+        identity = "no image header found, the debugger can only match it by name"
+    print("%d functions, %d types, %d locals, %d globals, %s -> %s, %s" % (
         len(symbols.sections[b"FUNC"]), len(symbols.sections[b"TYPE"]) - 1,
-        len(symbols.sections[b"VAR "]), len(symbols.sections[b"GVAR"]), c_path, ids_path))
+        len(symbols.sections[b"VAR "]), len(symbols.sections[b"GVAR"]), identity, c_path,
+        ids_path))
 
 
 if __name__ == "__main__":

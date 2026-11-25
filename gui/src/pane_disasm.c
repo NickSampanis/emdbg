@@ -1,5 +1,6 @@
-/* Disassembly pane: instructions from the current pc onwards, decoded by dbgeng (Zydis),
- * refreshed on every stop. Scrolling near the bottom decodes the next instructions. */
+/* Disassembly pane: instructions around the current pc, decoded by dbgeng (Zydis), refreshed
+ * on every stop. Scrolling near the bottom decodes the next instructions, near the top the
+ * ones before the first (dbg_disasm_back). */
 #include "app.h"
 
 #include <inttypes.h>
@@ -47,14 +48,12 @@ static void copy_line(const dbg_insn *in)
 }
 
 /* Right-click menu of one instruction row. */
-static void row_menu(app_state *app, const dbg_insn *in)
+static void row_menu(app_state *app, cpu_view *view, const dbg_insn *in)
 {
     if (!igBeginPopupContextItem("ctx", ImGuiPopupFlags_MouseButtonRight))
         return;
-    app->selected = in->addr;
-    if (igMenuItem_Bool(dbg_bp_find(app->dbg, in->addr) ? "Remove breakpoint" : "Set breakpoint",
-                        "F2", false, true))
-        app_toggle_bp(app, in->addr);
+    view->selected = in->addr;
+    app_bp_menu_items(app, view, in->addr);
     igSeparator();
     if (igMenuItem_Bool("Copy address", "Ctrl+C", false, true))
         copy_address(in->addr);
@@ -68,7 +67,8 @@ static void row_menu(app_state *app, const dbg_insn *in)
 }
 
 /* One instruction row. Returns true if it was double-clicked (toggle a breakpoint). */
-static bool draw_row(app_state *app, uint32_t i, uint64_t pc, float line_h, int scroll_index)
+static bool draw_row(app_state *app, cpu_view *view, uint32_t i, uint64_t pc, float line_h,
+                     int scroll_index)
 {
     const dbg_insn *in;
     const dbg_bp   *bp;
@@ -76,34 +76,38 @@ static bool draw_row(app_state *app, uint32_t i, uint64_t pc, float line_h, int 
     char            text[48];
     char            symbol[160];
     bool            is_pc, is_frame, toggle = false;
+    bool            hover_pushed;
     uint32_t        k;
     int             n;
 
-    in = &app->code[i];
+    in = &view->code[i];
     is_pc = in->addr == pc;
-    is_frame = app->view_frame && in->addr == app->frame_pc;
+    is_frame = view->view_frame && in->addr == view->frame_pc;
     igTableNextRow(0, 0);
     if (is_pc)
         igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_PC_BG, -1);
     else if (is_frame)
         igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_FRAME_BG, -1);
 
-    bp = dbg_bp_find(app->dbg, in->addr);
-    if (bp && bp->enabled && !is_pc && !is_frame)
+    bp = dbg_bp_find(app->dbg, in->addr, EM_BP_EXEC);
+    if (bp && app_bp_stops(bp, view->cpu) && !is_pc && !is_frame)
         igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_BP_BG, -1);
 
     igTableSetColumnIndex(0);
     igPushID_Int((int)i);
-    if (igSelectable_Bool("##row", in->addr == app->selected,
+    hover_pushed = app_row_hover_begin(app, in->addr == view->selected);
+    if (igSelectable_Bool("##row", in->addr == view->selected,
                           ImGuiSelectableFlags_SpanAllColumns, v2(0, 0)))
-        app_select(app, in->addr, PANE_DISASM);
+        view_select(view, in->addr, PANE_DISASM);
+    app_row_hover_end(hover_pushed);
     rmin = igGetItemRectMin();
     if (igIsItemHovered(0) && igIsMouseDoubleClicked_Nil(ImGuiMouseButton_Left))
         toggle = true;
-    row_menu(app, in);
+    row_menu(app, view, in);
     igPopID();
+    bp = dbg_bp_find(app->dbg, in->addr, EM_BP_EXEC);
     if (bp)
-        app_draw_bp_dot(rmin, line_h, bp->enabled);
+        app_draw_bp_mark(rmin, line_h, bp, view->cpu);
     if (is_pc)
         app_draw_pc_arrow(rmin, line_h);
     else if (is_frame)
@@ -123,7 +127,10 @@ static bool draw_row(app_state *app, uint32_t i, uint64_t pc, float line_h, int 
     text_col(COL_DIM, text);
 
     igTableSetColumnIndex(3);
-    text_col(in->valid ? flow_color(in->flow) : COL_DIM, in->text);
+    if (in->valid)
+        syntax_asm_draw(in->text, flow_color(in->flow));
+    else
+        text_col(COL_DIM, in->text);
     if (in->has_target && dbg_sym_format(app->dbg, in->target, symbol, sizeof symbol)) {
         igSameLine(0, -1);
         text_col(COL_DIM, symbol);
@@ -132,17 +139,17 @@ static bool draw_row(app_state *app, uint32_t i, uint64_t pc, float line_h, int 
 }
 
 /* Row of `addr` in the code buffer, or -1. */
-static int code_index(const app_state *app, uint64_t addr)
+static int code_index(const cpu_view *view, uint64_t addr)
 {
     uint32_t i;
 
-    for (i = 0; i < app->code_len; i++)
-        if (app->code[i].addr == addr)
+    for (i = 0; i < view->code_len; i++)
+        if (view->code[i].addr == addr)
             return (int)i;
     return -1;
 }
 
-void pane_disasm(app_state *app)
+void pane_disasm(app_state *app, cpu_view *view)
 {
     ImGuiTableFlags   flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
                               ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV |
@@ -151,6 +158,7 @@ void pane_disasm(app_state *app)
     uint64_t          toggle_addr = 0;
     bool              do_toggle = false;
     bool              load_more = false;
+    bool              load_above = false;
     float             line_h;
     uint64_t          pc;
     int               scroll_index = -1;
@@ -158,33 +166,40 @@ void pane_disasm(app_state *app)
 
     if (!app->show_disasm)
         return;
-    if (!igBegin(WIN_DISASM, &app->show_disasm, 0)) {
+    if (!pane_begin(app, view, WIN_DISASM, PANE_DISASM, &app->show_disasm)) {
         igEnd();
-        app->scroll_mask &= ~PANE_DISASM;
+        view->scroll_mask &= ~PANE_DISASM;
         return;
     }
 
-    if (!app->dbg || !dbg_regs(app->dbg)) {
-        igTextDisabled(app->dbg && dbg_get_state(app->dbg) == DBG_STATE_RUNNING
-                           ? "Target is running." : "Not connected.");
+    if (view_unavailable(app, view)) {
         igEnd();
-        app->scroll_mask &= ~PANE_DISASM;
+        view->scroll_mask &= ~PANE_DISASM;
         return;
     }
     /* Another pane selected an address that is not in the buffer: show code from there. */
-    if ((app->scroll_mask & PANE_DISASM) && app->selected) {
-        scroll_index = code_index(app, app->selected);
+    if ((view->scroll_mask & PANE_DISASM) && view->selected) {
+        scroll_index = code_index(view, view->selected);
         if (scroll_index < 0) {
-            app_code_load(app, app->selected);
-            scroll_index = code_index(app, app->selected);
+            view_code_load(app, view, view->selected);
+            scroll_index = code_index(view, view->selected);
         }
     }
-    if (!app->code_len) {
-        igTextDisabled("Cannot read memory at %016" PRIx64 ".", app->code_addr);
+    if (!view->code_len) {
+        igTextDisabled("Cannot read memory at %016" PRIx64 ".", view->code_addr);
         igEnd();
-        app->scroll_mask &= ~PANE_DISASM;
+        view->scroll_mask &= ~PANE_DISASM;
         return;
     }
+
+    /* Rows were put above the first one last frame: keep the same rows in view. The content
+     * size is set too, or the new scroll would be clamped to last frame's (shorter) table. */
+    if (view->code_added_above && view->code_row_h > 0 && scroll_index < 0) {
+        igSetNextWindowContentSize(v2(0, (float)(view->code_len + 1) * view->code_row_h));
+        igSetNextWindowScroll(v2(-1.0f, view->code_scroll_y +
+                                        (float)view->code_added_above * view->code_row_h));
+    }
+    view->code_added_above = 0;
 
     if (igBeginTable("disasm", 4, flags, v2(0, 0), 0)) {
         line_h = igGetTextLineHeight();
@@ -195,29 +210,36 @@ void pane_disasm(app_state *app)
         igTableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch, 0, 0);
         igTableHeadersRow();
 
-        pc = dbg_pc(app->dbg);
+        pc = view->pc;
         clipper = ImGuiListClipper_ImGuiListClipper();
-        ImGuiListClipper_Begin(clipper, (int)app->code_len, -1.0f);
+        ImGuiListClipper_Begin(clipper, (int)view->code_len, -1.0f);
         if (scroll_index >= 0)
             ImGuiListClipper_IncludeItemByIndex(clipper, scroll_index);
         while (ImGuiListClipper_Step(clipper)) {
             for (i = clipper->DisplayStart; i < clipper->DisplayEnd; i++) {
-                if (draw_row(app, (uint32_t)i, pc, line_h, scroll_index)) {
-                    toggle_addr = app->code[i].addr;
+                if (draw_row(app, view, (uint32_t)i, pc, line_h, scroll_index)) {
+                    toggle_addr = view->code[i].addr;
                     do_toggle = true;
                 }
             }
         }
+        if (clipper->ItemsHeight > 0)
+            view->code_row_h = clipper->ItemsHeight;
         ImGuiListClipper_End(clipper);
         ImGuiListClipper_destroy(clipper);
+        view->code_scroll_y = igGetScrollY();
 
-        /* Near the bottom (or the code does not fill the pane): decode the next chunk. */
-        if (!app->code_end && igGetScrollY() >= igGetScrollMaxY() - line_h * LOAD_AHEAD_ROWS)
+        /* Near the bottom (or the code does not fill the pane): decode the next chunk. Near
+         * the top: decode the instructions before the first one. */
+        if (!view->code_end && igGetScrollY() >= igGetScrollMaxY() - line_h * LOAD_AHEAD_ROWS)
             load_more = true;
-        if (app->code_end) {
+        else if (!view->code_begin && scroll_index < 0 &&
+                 igGetScrollY() <= line_h * LOAD_AHEAD_ROWS)
+            load_above = true;
+        if (view->code_end) {
             igTableNextRow(0, 0);
             igTableSetColumnIndex(3);
-            igTextDisabled(app->code_len >= APP_CODE_MAX ? "(row limit reached)"
+            igTextDisabled(view->code_len >= APP_CODE_MAX ? "(row limit reached)"
                                                          : "(memory not readable after here)");
         }
         igEndTable();
@@ -226,18 +248,20 @@ void pane_disasm(app_state *app)
     /* Ctrl+C copies the selected address; F2 toggles a breakpoint on it (x64dbg). */
     if (igIsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
         if (igIsKeyChordPressed_Nil(ImGuiMod_Ctrl | ImGuiKey_C))
-            copy_address(app->selected);
+            copy_address(view->selected);
         if (igIsKeyChordPressed_Nil(ImGuiKey_F2)) {
-            toggle_addr = app->selected;
+            toggle_addr = view->selected;
             do_toggle = true;
         }
     }
-    app->scroll_mask &= ~PANE_DISASM;
+    view->scroll_mask &= ~PANE_DISASM;
     igEnd();
 
-    /* After the table: these change app->code. */
+    /* After the table: these change view->code. */
     if (load_more)
-        app_code_more(app);
+        view_code_more(app, view);
+    else if (load_above)
+        view->code_added_above = view_code_above(app, view, APP_CODE_INSNS);
     if (do_toggle)
         app_toggle_bp(app, toggle_addr);
 }

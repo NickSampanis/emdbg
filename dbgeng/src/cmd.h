@@ -7,10 +7,12 @@
 #include "dbg.h"
 
 typedef struct cmd_args {
-    const char *line;
-    const char *cursor;
-    const char *err_at;
-    char        err[160];
+    const char        *line;
+    const char        *cursor;
+    const char        *err_at;
+    char               err[160];
+    const dbg_cpu_set *cpus;
+    bool               reported;
 } cmd_args;
 
 dbg_status cmd_fail(IN OUT cmd_args *args, OPT_IN const char *at, IN const char *fmt, ...);
@@ -30,6 +32,7 @@ typedef struct reg_def {
 const reg_def *reg_find(IN const char *name, IN size_t len);
 
 dbg_status     value_dx(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args);
+dbg_status     value_dt(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args);
 dbg_status     value_dv(IN OUT dbg_ctx *dbg);
 uint64_t       reg_get(IN const em_x86_regs *regs, IN const reg_def *reg);
 void           reg_set(IN OUT em_x86_regs *regs, IN const reg_def *reg, IN uint64_t value);

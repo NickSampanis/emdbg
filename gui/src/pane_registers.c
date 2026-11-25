@@ -99,7 +99,59 @@ static void row_menu(const em_x86_regs *r, const reg_row *row)
     igEndPopup();
 }
 
-void pane_registers(app_state *app)
+static void load_frame_regs(app_state *app, cpu_view *view)
+{
+    view->frame_regs_loaded = true;
+    view->frame_regs_ok = false;
+    if (!view_bind(app, view) || dbg_get_frame(app->dbg) != view->view_frame ||
+        dbg_get_frame_regs(app->dbg, &view->frame_regs) != DBG_OK)
+        return;
+    view->frame_regs_ok = true;
+    if (!dbg_sym_format(app->dbg, view->frame_regs.pc, view->frame_regs_site,
+                        sizeof view->frame_regs_site))
+        snprintf(view->frame_regs_site, sizeof view->frame_regs_site, "%016" PRIx64,
+                 view->frame_regs.pc);
+}
+
+/* The selected caller frame's registers above the live ones: only what the unwinder
+ * recovered (rsp, nonvolatile registers, home-space spills at entry). */
+static void frame_regs_section(app_state *app, cpu_view *view, ImGuiTableFlags flags)
+{
+    const dbg_frame_reg *reg;
+    char                 header[224];
+    char                 name[24];
+    char                 value[32];
+    uint32_t             i;
+
+    if (!view->frame_regs_loaded)
+        load_frame_regs(app, view);
+    if (!view->frame_regs_ok)
+        return;
+    snprintf(header, sizeof header, "Frame %02x  %s", view->frame_regs.number,
+             view->frame_regs_site);
+    text_col(COL_FRAME, header);
+    if (igBeginTable("frame_regs", 2, flags & ~ImGuiTableFlags_ScrollY, v2(0, 0), 0)) {
+        for (i = 0; i <= view->frame_regs.count; i++) {
+            reg = i ? &view->frame_regs.regs[i - 1] : NULL;
+            snprintf(name, sizeof name, "%s%s", reg ? reg->name : "rip",
+                     reg && reg->at_entry ? " (entry)" : "");
+            snprintf(value, sizeof value, "%016" PRIx64, reg ? reg->value : view->frame_regs.pc);
+            igTableNextRow(0, 0);
+            igTableSetColumnIndex(0);
+            text_col(reg && reg->at_entry ? COL_DIM : COL_HEADER, name);
+            igTableSetColumnIndex(1);
+            igTextUnformatted(value, NULL);
+            if (igIsItemHovered(0) && reg && reg->at_entry)
+                igSetTooltip("Spilled to its home slot by the prolog: the value at entry");
+        }
+        igEndTable();
+    }
+    igSeparator();
+    snprintf(header, sizeof header, "CPU %u (live)", view->cpu);
+    text_col(COL_DIM, header);
+}
+
+void pane_registers(app_state *app, cpu_view *view)
 {
     ImGuiTableFlags    flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit |
                                ImGuiTableFlags_RowBg;
@@ -111,18 +163,17 @@ void pane_registers(app_state *app)
 
     if (!app->show_regs)
         return;
-    if (!igBegin(WIN_REGS, &app->show_regs, 0)) {
+    if (!pane_begin(app, view, WIN_REGS, PANE_REGS, &app->show_regs)) {
         igEnd();
         return;
     }
-
-    regs = app->dbg ? dbg_regs(app->dbg) : NULL;
-    if (!regs) {
-        igTextDisabled(app->dbg && dbg_get_state(app->dbg) == DBG_STATE_RUNNING
-                           ? "Target is running." : "Not connected.");
+    if (view_unavailable(app, view)) {
         igEnd();
         return;
     }
+    regs = &view->last_regs;
+    if (view->view_frame)
+        frame_regs_section(app, view, flags);
 
     if (igBeginTable("regs", 2, flags, v2(0, 0), 0)) {
         for (i = 0; i < sizeof rows / sizeof rows[0]; i++) {
@@ -139,17 +190,17 @@ void pane_registers(app_state *app)
             igTableNextRow(0, 0);
             igTableSetColumnIndex(0);
             igPushID_Int((int)i);
-            if (igSelectable_Bool("##sel", app->sel_reg == (int)i,
+            if (igSelectable_Bool("##sel", view->sel_reg == (int)i,
                                   ImGuiSelectableFlags_SpanAllColumns, v2(0, 0)))
-                app->sel_reg = (int)i;
+                view->sel_reg = (int)i;
             if (igIsItemHovered(0) && igIsMouseClicked_Bool(ImGuiMouseButton_Right, false))
-                app->sel_reg = (int)i;
+                view->sel_reg = (int)i;
             row_menu(regs, row);
             igPopID();
             igSameLine(0, 0);
             text_col(COL_HEADER, row->name);
             igTableSetColumnIndex(1);
-            if (app->have_prev && v != row_value(&app->prev_regs, row))
+            if (view->have_prev && v != row_value(&view->prev_regs, row))
                 text_col(COL_CHANGED, value);
             else
                 igTextUnformatted(value, NULL);
@@ -165,10 +216,10 @@ void pane_registers(app_state *app)
     }
 
     /* Ctrl+C copies the selected register's value. */
-    if (app->sel_reg >= 0 && (size_t)app->sel_reg < sizeof rows / sizeof rows[0] &&
-        rows[app->sel_reg].name && igIsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+    if (view->sel_reg >= 0 && (size_t)view->sel_reg < sizeof rows / sizeof rows[0] &&
+        rows[view->sel_reg].name && igIsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
         igIsKeyChordPressed_Nil(ImGuiMod_Ctrl | ImGuiKey_C)) {
-        format_value(regs, &rows[app->sel_reg], value, sizeof value);
+        format_value(regs, &rows[view->sel_reg], value, sizeof value);
         igSetClipboardText(value);
     }
     igEnd();

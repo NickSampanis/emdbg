@@ -1,35 +1,55 @@
 /* Call Stack pane: frames from dbg_stack_walk, walked again after each refresh (stop or
  * command). Double-click a frame (or use its menu) to make it the selected frame: that
- * runs ".frame N", so Locals, Watch, dv and dx evaluate in that frame and the code panes
- * show it (layout.c, follow_frame). */
+ * runs ".frame N" on the pane's processor, so its Locals, Watch, dv and dx evaluate in
+ * that frame and its code panes show it (layout.c, follow_frame). */
 #include "app.h"
 
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
+typedef struct stack_walk {
+    app_state *app;
+    cpu_view  *view;
+} stack_walk;
+
 static bool add_frame(void *user, const dbg_frame *frame)
 {
-    app_state *app;
+    stack_walk *walk;
+    cpu_view   *view;
 
-    app = (app_state *)user;
-    if (app->stack_count >= APP_FRAMES)
+    walk = (stack_walk *)user;
+    view = walk->view;
+    if (view->stack_count >= APP_FRAMES)
         return false;
-    app->stack_frames[app->stack_count] = *frame;
-    if (!dbg_sym_format(app->dbg, frame->pc, app->stack_sites[app->stack_count],
-                        sizeof app->stack_sites[0]))
-        snprintf(app->stack_sites[app->stack_count], sizeof app->stack_sites[0],
+    view->stack_frames[view->stack_count] = *frame;
+    if (!dbg_frame_format(walk->app->dbg, frame, view->stack_sites[view->stack_count],
+                          sizeof view->stack_sites[0]))
+        snprintf(view->stack_sites[view->stack_count], sizeof view->stack_sites[0],
                  "0x%016" PRIx64, frame->pc);
-    app->stack_count++;
+    view->stack_count++;
     return true;
 }
 
-static void switch_frame(app_state *app, uint32_t number)
+static void load_frames(app_state *app, cpu_view *view)
+{
+    stack_walk walk;
+
+    view->stack_loaded = true;
+    view->stack_count = 0;
+    if (!view_bind(app, view))
+        return;
+    walk.app = app;
+    walk.view = view;
+    dbg_stack_walk(app->dbg, APP_FRAMES, add_frame, &walk);
+}
+
+static void switch_frame(app_state *app, cpu_view *view, uint32_t number)
 {
     char line[32];
 
     snprintf(line, sizeof line, ".frame %x", number);
-    app_exec(app, line);
+    app_exec(app, view, line);
 }
 
 static void copy_hex(uint64_t value)
@@ -40,19 +60,19 @@ static void copy_hex(uint64_t value)
     igSetClipboardText(text);
 }
 
-static void frame_menu(app_state *app, int index, int *switch_to)
+static void frame_menu(cpu_view *view, int index, int *switch_to)
 {
     const dbg_frame *frame;
 
     if (!igBeginPopupContextItem("frame_menu", ImGuiPopupFlags_MouseButtonRight))
         return;
-    frame = &app->stack_frames[index];
+    frame = &view->stack_frames[index];
     if (igMenuItem_Bool("Switch to frame", "double-click", false,
-                        frame->number != dbg_get_frame(app->dbg)))
+                        frame->number != view->view_frame))
         *switch_to = (int)frame->number;
     igSeparator();
     if (igMenuItem_Bool("Copy call site", NULL, false, true))
-        igSetClipboardText(app->stack_sites[index]);
+        igSetClipboardText(view->stack_sites[index]);
     if (igMenuItem_Bool("Copy address", NULL, false, true))
         copy_hex(frame->pc);
     if (igMenuItem_Bool("Copy return address", NULL, false, frame->have_return))
@@ -62,7 +82,7 @@ static void frame_menu(app_state *app, int index, int *switch_to)
     igEndPopup();
 }
 
-static void draw_frames(app_state *app)
+static void draw_frames(app_state *app, cpu_view *view)
 {
     ImGuiTableFlags  flags;
     const dbg_frame *frame;
@@ -72,7 +92,7 @@ static void draw_frames(app_state *app)
     int              switch_to;
 
     switch_to = -1;
-    selected = dbg_get_frame(app->dbg);
+    selected = view->view_frame;
     flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
             ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit;
     if (!igBeginTable("stack", 4, flags, v2(0, 0), 0))
@@ -84,8 +104,8 @@ static void draw_frames(app_state *app)
     igTableSetupColumn("Return Address", ImGuiTableColumnFlags_WidthFixed, 0, 0);
     igTableHeadersRow();
 
-    for (index = 0; index < app->stack_count; index++) {
-        frame = &app->stack_frames[index];
+    for (index = 0; index < view->stack_count; index++) {
+        frame = &view->stack_frames[index];
         igTableNextRow(0, 0);
         if (index == 0)
             igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_PC_BG, -1);
@@ -100,11 +120,11 @@ static void draw_frames(app_state *app)
                               ImGuiSelectableFlags_AllowDoubleClick, v2(0, 0)) &&
             igIsMouseDoubleClicked_Nil(ImGuiMouseButton_Left))
             switch_to = (int)frame->number;
-        frame_menu(app, index, &switch_to);
+        frame_menu(view, index, &switch_to);
         igPopID();
 
         igTableSetColumnIndex(1);
-        igTextUnformatted(app->stack_sites[index], NULL);
+        igTextUnformatted(view->stack_sites[index], NULL);
         igTableSetColumnIndex(2);
         snprintf(text, sizeof text, "%016" PRIX64, frame->sp);
         text_col(COL_ADDR, text);
@@ -116,36 +136,29 @@ static void draw_frames(app_state *app)
             igTextDisabled("-");
         }
     }
-    if (app->stack_count && !app->stack_frames[app->stack_count - 1].have_cfa) {
+    if (view->stack_count && !view->stack_frames[view->stack_count - 1].have_caller_sp) {
         igTableNextRow(0, 0);
         igTableSetColumnIndex(1);
-        igTextDisabled("(no unwind information below here: load the module's symbols with lds)");
+        igTextDisabled("(no unwind information below here: load the module's symbols with load)");
     }
     igEndTable();
 
     if (switch_to >= 0 && (uint32_t)switch_to != selected)
-        switch_frame(app, (uint32_t)switch_to);
+        switch_frame(app, view, (uint32_t)switch_to);
 }
 
-void pane_stack(app_state *app)
+void pane_stack(app_state *app, cpu_view *view)
 {
     if (!app->show_stack)
         return;
-    if (!igBegin(WIN_STACK, &app->show_stack, 0)) {
+    if (!pane_begin(app, view, WIN_STACK, PANE_STACK, &app->show_stack)) {
         igEnd();
         return;
     }
-    if (!app->dbg || dbg_get_state(app->dbg) == DBG_STATE_DISCONNECTED) {
-        igTextDisabled("Not connected.");
-    } else if (dbg_get_state(app->dbg) == DBG_STATE_RUNNING) {
-        igTextDisabled("Target is running.");
-    } else {
-        if (!app->stack_loaded) {
-            app->stack_loaded = true;
-            app->stack_count = 0;
-            dbg_stack_walk(app->dbg, APP_FRAMES, add_frame, app);
-        }
-        draw_frames(app);
+    if (!view_unavailable(app, view)) {
+        if (!view->stack_loaded)
+            load_frames(app, view);
+        draw_frames(app, view);
     }
     igEnd();
 }

@@ -5,12 +5,20 @@
 
 #define SCOPE_DEPTH 16u
 
+typedef struct open_inline {
+    uint32_t die_depth;
+    uint32_t site;
+} open_inline;
+
 typedef struct function_walk {
     dwarf_reader *reader;
     const char   *name;
     size_t        name_len;
     uint32_t      first_func;
     uint32_t      func_count;
+    open_inline   inlines[SCOPE_DEPTH];
+    uint32_t      inline_count;
+    uint32_t      site;
 } function_walk;
 
 typedef struct local_walk {
@@ -19,6 +27,7 @@ typedef struct local_walk {
     uint64_t          scope_start;
     uint64_t          scope_end;
     uint32_t          depth;
+    uint32_t          owner;
 } local_walk;
 
 typedef struct scope_span {
@@ -79,6 +88,118 @@ static void record_function(IN OUT dwarf_reader *reader, IN uint64_t offset, IN 
     reader->function_count++;
 }
 
+static void add_inline_range(IN void *user, IN uint64_t start, IN uint64_t end)
+{
+    function_walk     *walk;
+    const dwarf_input *input;
+
+    walk = user;
+    input = walk->reader->input;
+    if (start < input->code_start || end > input->code_end)
+        return;
+    symbuild_inline_range(walk->reader->builder, walk->site, input->bias + start,
+                          input->bias + end);
+}
+
+static void remember_call(IN OUT dwarf_reader *reader, IN uint32_t site, IN uint64_t file,
+                          IN uint32_t line)
+{
+    dwarf_call_site *grown;
+    uint32_t         capacity;
+
+    if (reader->call_site_count == reader->call_site_cap) {
+        capacity = reader->call_site_cap ? reader->call_site_cap * 2 : 64;
+        grown = realloc(reader->call_sites, capacity * sizeof *grown);
+        if (!grown) {
+            reader->builder->status = DBG_E_NOMEM;
+            return;
+        }
+        reader->call_sites = grown;
+        reader->call_site_cap = capacity;
+    }
+    reader->call_sites[reader->call_site_count].site = site;
+    reader->call_sites[reader->call_site_count].file = file;
+    reader->call_sites[reader->call_site_count].line = line;
+    reader->call_site_count++;
+}
+
+static void remember_inline_die(IN OUT dwarf_reader *reader, IN uint64_t offset, IN uint32_t site)
+{
+    dwarf_inline_die *grown;
+    uint32_t          capacity;
+
+    if (reader->inline_die_count == reader->inline_die_cap) {
+        capacity = reader->inline_die_cap ? reader->inline_die_cap * 2 : 64;
+        grown = realloc(reader->inline_dies, capacity * sizeof *grown);
+        if (!grown) {
+            reader->builder->status = DBG_E_NOMEM;
+            return;
+        }
+        reader->inline_dies = grown;
+        reader->inline_die_cap = capacity;
+    }
+    reader->inline_dies[reader->inline_die_count].offset = offset;
+    reader->inline_dies[reader->inline_die_count].site = site;
+    reader->inline_die_count++;
+}
+
+static int compare_inline_dies(IN const void *left, IN const void *right)
+{
+    const dwarf_inline_die *left_die;
+    const dwarf_inline_die *right_die;
+
+    left_die = left;
+    right_die = right;
+    if (left_die->offset == right_die->offset)
+        return 0;
+    return left_die->offset < right_die->offset ? -1 : 1;
+}
+
+static uint32_t inline_site_of(IN const dwarf_reader *reader, IN uint64_t offset)
+{
+    dwarf_inline_die        key;
+    const dwarf_inline_die *found;
+
+    if (!reader->inline_die_count)
+        return SYM_NO_INLINE;
+    key.offset = offset;
+    found = bsearch(&key, reader->inline_dies, reader->inline_die_count,
+                    sizeof *reader->inline_dies, compare_inline_dies);
+    return found ? found->site : SYM_NO_INLINE;
+}
+
+static void visit_inline(IN OUT function_walk *walk, IN const dwarf_die *die, IN uint32_t depth)
+{
+    dwarf_value value;
+    const char *name;
+    uint64_t    file;
+    uint32_t    line;
+    uint32_t    parent;
+
+    if (walk->inline_count >= SCOPE_DEPTH)
+        return;
+    name = dwarf_die_name(walk->reader, die);
+    if (!name || !*name)
+        name = "<inlined>";
+    parent = walk->inline_count ? walk->inlines[walk->inline_count - 1].site : SYM_NO_INLINE;
+    walk->site = symbuild_inline(walk->reader->builder, name, strlen(name), parent,
+                                 walk->inline_count + 1);
+    if (walk->site == SYM_NO_INLINE)
+        return;
+    walk->inlines[walk->inline_count].die_depth = depth;
+    walk->inlines[walk->inline_count].site = walk->site;
+    walk->inline_count++;
+    remember_inline_die(walk->reader, die->offset, walk->site);
+    symbuild_inline_call(walk->reader->builder, walk->site, UINT32_MAX, 0);
+    dwarf_die_ranges(walk->reader, die, add_inline_range, walk);
+    file = dwarf_attr(walk->reader, die, DW_AT_call_file, &value) ? value.number : 0;
+    line = dwarf_attr(walk->reader, die, DW_AT_call_line, &value) && value.number <= UINT32_MAX
+               ? (uint32_t)value.number
+               : 0;
+    if (line && die->unit->has_stmt_list)
+        remember_call(walk->reader, walk->site, file, line);
+}
+
 static void visit_function(IN void *user, IN const dwarf_die *die, IN const dwarf_parent *parents,
                            IN uint32_t depth)
 {
@@ -86,8 +207,13 @@ static void visit_function(IN void *user, IN const dwarf_die *die, IN const dwar
     dwarf_value    value;
 
     (void)parents;
-    (void)depth;
     walk = user;
+    while (walk->inline_count && walk->inlines[walk->inline_count - 1].die_depth >= depth)
+        walk->inline_count--;
+    if (die->abbrev->tag == DW_TAG_inlined_subroutine) {
+        visit_inline(walk, die, depth);
+        return;
+    }
     if (die->abbrev->tag != DW_TAG_subprogram) {
         dwarf_index_type(walk->reader, die);
         return;
@@ -144,6 +270,18 @@ static void add_local(IN void *user, IN const dwarf_die *die, IN const dwarf_par
         dwarf_children(walk->reader, die, add_local, &inner);
         return;
     }
+    if (tag == DW_TAG_inlined_subroutine) {
+        if (walk->depth >= SCOPE_DEPTH)
+            return;
+        inner = *walk;
+        inner.depth++;
+        inner.scope_start = 0;
+        inner.scope_end = 0;
+        inner.owner = SYM_VAR_OWNER(inline_site_of(walk->reader, die->offset));
+        if (inner.owner)
+            dwarf_children(walk->reader, die, add_local, &inner);
+        return;
+    }
     if ((tag != DW_TAG_formal_parameter && tag != DW_TAG_variable) ||
         (dwarf_attr(walk->reader, die, DW_AT_declaration, &value) && value.number))
         return;
@@ -156,6 +294,7 @@ static void add_local(IN void *user, IN const dwarf_die *die, IN const dwarf_par
     var.flags = tag == DW_TAG_formal_parameter ? SYM_VAR_PARAM : SYM_VAR_LOCAL;
     var.scope_start = walk->scope_start;
     var.scope_end = walk->scope_end;
+    var.owner = walk->owner;
     var.first_loc = walk->reader->builder->location_count;
     var.loc_count = dwarf_var_locations(walk->reader, die, &walk->base);
     if (var.loc_count == 1 &&
@@ -173,6 +312,9 @@ void dwarf_function_locals(IN OUT dwarf_reader *reader)
     uint32_t              func;
     uint32_t              first;
 
+    if (reader->inline_die_count)
+        qsort(reader->inline_dies, reader->inline_die_count, sizeof *reader->inline_dies,
+              compare_inline_dies);
     for (index = 0; index < reader->function_count && reader->builder->status == DBG_OK; index++) {
         function = &reader->functions[index];
         if (!dwarf_die_at(reader, function->offset, &die) || !die.abbrev)

@@ -9,6 +9,11 @@
 #include "dbg.h"
 
 #define EPILOG_MAX_INSNS 16u
+#define BACK_EXACT_MAX   4096u
+#define BACK_GUESS_MAX   1024u
+#define BACK_GUESS_BYTES 8u
+#define BACK_GUESS_EXTRA 32u
+#define BACK_PAGE_MASK   0xfffu
 
 static void zydis_mode(IN dbg_cpu_mode mode, OUT ZydisMachineMode *machine_mode,
                        OUT ZydisStackWidth *stack_width)
@@ -221,7 +226,7 @@ bool disasm_epilog(IN const uint8_t *code, IN uint32_t len, OUT epilog_info *epi
             total += 8;
         } else if (insn.mnemonic == ZYDIS_MNEMONIC_RET ||
                    (count > 0 && insn.mnemonic == ZYDIS_MNEMONIC_JMP)) {
-            epilog->cfa_offset = total + 8;
+            epilog->caller_sp_offset = total + 8;
             return epilog->base != NULL;
         } else {
             return false;
@@ -229,6 +234,45 @@ bool disasm_epilog(IN const uint8_t *code, IN uint32_t len, OUT epilog_info *epi
         position += insn.length;
     }
     return false;
+}
+
+uint8_t disasm_home_spills(IN const uint8_t *code, IN uint32_t len, IN uint32_t executed)
+{
+    static const ZydisRegister args[DISASM_HOME_SLOTS] = {
+        ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX, ZYDIS_REGISTER_R8, ZYDIS_REGISTER_R9,
+    };
+    ZydisDecoder            decoder;
+    ZydisDecodedInstruction insn;
+    ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT];
+    uint32_t                position;
+    uint32_t                index;
+    uint8_t                 spilled;
+
+    position = 0;
+    spilled = 0;
+    if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)))
+        return 0;
+    while (position < len) {
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, code + position, len - position, &insn,
+                                                 operands)))
+            break;
+        if (insn.mnemonic != ZYDIS_MNEMONIC_MOV ||
+            operands[0].type != ZYDIS_OPERAND_TYPE_MEMORY ||
+            operands[0].mem.base != ZYDIS_REGISTER_RSP ||
+            operands[0].mem.index != ZYDIS_REGISTER_NONE ||
+            operands[1].type != ZYDIS_OPERAND_TYPE_REGISTER)
+            break;
+        for (index = 0; index < DISASM_HOME_SLOTS; index++)
+            if (operands[1].reg.value == args[index] &&
+                operands[0].mem.disp.value == (int64_t)(index + 1) * 8)
+                break;
+        if (index == DISASM_HOME_SLOTS)
+            break;
+        position += insn.length;
+        if (position <= executed)
+            spilled |= (uint8_t)(1u << index);
+    }
+    return spilled;
 }
 
 dbg_status dbg_disasm(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_insn *insns, IN uint32_t max,
@@ -271,4 +315,242 @@ dbg_status dbg_disasm(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_insn *insns
     free(buf);
     *count = decoded;
     return DBG_OK;
+}
+
+static bool code_start_before(IN OUT dbg_ctx *dbg, IN uint64_t end, OUT uint64_t *start)
+{
+    sym_line_info line_info;
+    uint64_t      candidate;
+
+    if (!end)
+        return false;
+    candidate = sym_func_start(dbg, end - 1);
+    if (candidate && candidate < end && end - candidate <= BACK_EXACT_MAX) {
+        *start = candidate;
+        return true;
+    }
+    if (unwind_function_start(dbg, end - 1, &candidate) && candidate < end &&
+        end - candidate <= BACK_EXACT_MAX) {
+        *start = candidate;
+        return true;
+    }
+    if (sym_line_at(dbg, end - 1, &line_info) && line_info.start < end &&
+        end - line_info.start <= BACK_EXACT_MAX) {
+        *start = line_info.start;
+        return true;
+    }
+    return false;
+}
+
+static uint32_t walk_starts(IN const ZydisDecoder *decoder, IN const uint8_t *buf, IN uint32_t len,
+                            IN uint32_t from, OUT uint32_t *offsets, IN uint32_t cap,
+                            OUT bool *landed)
+{
+    ZydisDecodedInstruction insn;
+    uint32_t                position;
+    uint32_t                found;
+
+    position = from;
+    found = 0;
+    *landed = false;
+    while (position < len) {
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(decoder, ZYAN_NULL, buf + position,
+                                                        len - position, &insn)))
+            return found;
+        offsets[found % cap] = position;
+        found++;
+        position += insn.length;
+    }
+    *landed = position == len;
+    return found;
+}
+
+static uint32_t walk_lengths(IN const uint8_t *lengths, IN uint32_t len, IN uint32_t from,
+                             OPT_OUT uint32_t *votes, OPT_IN const uint32_t *scores,
+                             OUT uint64_t *score, OUT bool *landed)
+{
+    uint32_t position;
+    uint32_t found;
+
+    position = from;
+    found = 0;
+    *score = 0;
+    while (position < len && lengths[position]) {
+        if (votes)
+            votes[position]++;
+        if (scores)
+            *score += scores[position];
+        found++;
+        position += lengths[position];
+    }
+    *landed = position == len;
+    return found;
+}
+
+static bool guess_starts(IN const ZydisDecoder *decoder, IN const uint8_t *buf, IN uint32_t len,
+                         OUT uint32_t *offsets, IN uint32_t cap, OUT uint32_t *found)
+{
+    ZydisDecodedInstruction insn;
+    uint8_t                 lengths[BACK_GUESS_MAX];
+    uint32_t                votes[BACK_GUESS_MAX];
+    uint64_t                score;
+    uint64_t                best_score;
+    uint32_t                best;
+    uint32_t                from;
+    bool                    landed;
+    bool                    have;
+
+    have = false;
+    best = 0;
+    best_score = 0;
+    memset(votes, 0, len * sizeof *votes);
+    for (from = 0; from < len; from++)
+        lengths[from] = ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(decoder, ZYAN_NULL, buf + from,
+                                                                   len - from, &insn))
+                            ? insn.length : 0;
+    for (from = 0; from < len; from++)
+        if (walk_lengths(lengths, len, from, NULL, NULL, &score, &landed) && landed)
+            walk_lengths(lengths, len, from, votes, NULL, &score, &landed);
+    for (from = 0; from < len; from++) {
+        if (!walk_lengths(lengths, len, from, NULL, votes, &score, &landed) || !landed)
+            continue;
+        if (!have || score > best_score) {
+            best = from;
+            best_score = score;
+            have = true;
+        }
+    }
+    if (!have)
+        return false;
+    *found = 0;
+    for (from = best; from < len; from += lengths[from])
+        offsets[(*found)++ % cap] = from;
+    return true;
+}
+
+static uint32_t keep_last(IN uint64_t base, IN const uint32_t *offsets, IN uint32_t found,
+                          IN uint32_t cap, IN uint32_t room, OUT uint64_t *starts_end)
+{
+    uint32_t take;
+    uint32_t index;
+
+    take = found < room ? found : room;
+    for (index = 0; index < take; index++)
+        *(starts_end - 1 - index) = base + offsets[(found - 1 - index) % cap];
+    return take;
+}
+
+static bool read_back(IN OUT dbg_ctx *dbg, IN uint64_t end, IN OUT uint32_t *span,
+                      OUT uint8_t *buf)
+{
+    uint32_t done;
+
+    done = 0;
+    dbg_read_mem(dbg, EM_SPACE_VIRT, end - *span, buf, *span, &done);
+    if (done == *span)
+        return true;
+    *span = (uint32_t)(end & BACK_PAGE_MASK);
+    if (!*span)
+        return false;
+    done = 0;
+    dbg_read_mem(dbg, EM_SPACE_VIRT, end - *span, buf, *span, &done);
+    return done == *span;
+}
+
+dbg_status dbg_disasm_back(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_insn *insns,
+                           IN uint32_t max, OUT uint32_t *count, OPT_OUT bool *exact)
+{
+    ZydisDecoder     decoder;
+    ZydisMachineMode machine_mode;
+    ZydisStackWidth  stack_width;
+    dbg_cpu_mode     mode;
+    uint64_t        *starts;
+    uint32_t        *offsets;
+    uint8_t         *buf;
+    uint64_t         end;
+    uint64_t         start;
+    uint64_t         first;
+    uint32_t         span;
+    uint32_t         done;
+    uint32_t         found;
+    uint32_t         have;
+    uint32_t         index;
+    bool             landed;
+    bool             guessed;
+    dbg_status       status;
+
+    *count = 0;
+    if (exact)
+        *exact = true;
+    if (max == 0)
+        return DBG_OK;
+    if (max > 4096)
+        return DBG_E_BADARG;
+    mode = dbg_get_cpu_mode(dbg);
+    zydis_mode(mode, &machine_mode, &stack_width);
+    if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, machine_mode, stack_width)))
+        return DBG_E_BADARG;
+    starts = malloc(max * sizeof *starts);
+    offsets = malloc(max * sizeof *offsets);
+    buf = malloc(BACK_EXACT_MAX > max * 15 ? BACK_EXACT_MAX : max * 15);
+    if (!starts || !offsets || !buf) {
+        free(starts);
+        free(offsets);
+        free(buf);
+        return DBG_E_NOMEM;
+    }
+
+    have = 0;
+    end = addr;
+    guessed = false;
+    while (have < max && end && !guessed) {
+        if (code_start_before(dbg, end, &start)) {
+            span = (uint32_t)(end - start);
+            done = 0;
+            dbg_read_mem(dbg, EM_SPACE_VIRT, start, buf, span, &done);
+            if (done == span) {
+                found = walk_starts(&decoder, buf, span, 0, offsets, max, &landed);
+                if (landed && found) {
+                    have += keep_last(start, offsets, found, max, max - have,
+                                      starts + max - have);
+                    end = start;
+                    continue;
+                }
+            }
+        }
+        span = (max - have) * BACK_GUESS_BYTES + BACK_GUESS_EXTRA;
+        if (span > BACK_GUESS_MAX)
+            span = BACK_GUESS_MAX;
+        if (span > end)
+            span = (uint32_t)end;
+        if (!read_back(dbg, end, &span, buf) ||
+            !guess_starts(&decoder, buf, span, offsets, max, &found) || !found)
+            break;
+        have += keep_last(end - span, offsets, found, max, max - have, starts + max - have);
+        guessed = true;
+    }
+
+    status = DBG_OK;
+    if (have) {
+        first = starts[max - have];
+        done = 0;
+        status = dbg_read_mem(dbg, EM_SPACE_VIRT, first, buf, (uint32_t)(addr - first), &done);
+        if (done == addr - first) {
+            for (index = 0; index < have; index++) {
+                start = starts[max - have + index];
+                disasm_decode(mode, start, buf + (start - first), (uint32_t)(addr - start),
+                              &insns[index], NULL);
+            }
+            *count = have;
+            status = DBG_OK;
+        } else if (status == DBG_OK) {
+            status = DBG_E_FAULT;
+        }
+    }
+    if (exact)
+        *exact = !guessed;
+    free(starts);
+    free(offsets);
+    free(buf);
+    return status;
 }

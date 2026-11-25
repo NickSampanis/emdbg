@@ -99,13 +99,15 @@
 #define DW_OP_GNU_addr_index       0xfbu
 
 #define FRAME_BASE_NONE            0u
-#define FRAME_BASE_CFA             1u
+#define FRAME_BASE_CALLER_SP             1u
 #define FRAME_BASE_REG             2u
 #define DW_AT_stmt_list            0x10u
 #define DW_AT_low_pc               0x11u
 #define DW_AT_high_pc              0x12u
 #define DW_AT_comp_dir             0x1bu
 #define DW_AT_abstract_origin      0x31u
+#define DW_AT_call_file            0x58u
+#define DW_AT_call_line            0x59u
 #define DW_AT_declaration          0x3cu
 #define DW_AT_specification        0x47u
 #define DW_AT_ranges               0x55u
@@ -335,6 +337,17 @@ typedef struct dwarf_function {
     uint32_t func_count;
 } dwarf_function;
 
+typedef struct dwarf_call_site {
+    uint32_t site;
+    uint64_t file;
+    uint32_t line;
+} dwarf_call_site;
+
+typedef struct dwarf_inline_die {
+    uint64_t offset;
+    uint32_t site;
+} dwarf_inline_die;
+
 typedef struct dwarf_reader {
     dbg_ctx            *dbg;
     const dwarf_input  *input;
@@ -360,6 +373,12 @@ typedef struct dwarf_reader {
     dwarf_function     *functions;
     uint32_t            function_count;
     uint32_t            function_cap;
+    dwarf_call_site    *call_sites;
+    uint32_t            call_site_count;
+    uint32_t            call_site_cap;
+    dwarf_inline_die   *inline_dies;
+    uint32_t            inline_die_count;
+    uint32_t            inline_die_cap;
 } dwarf_reader;
 
 typedef struct dwarf_die {
@@ -419,6 +438,7 @@ bool        dwarf_indexed_addr(IN const dwarf_reader *reader, IN const dwarf_uni
                                IN uint64_t index, OUT uint64_t *addr);
 
 void        dwarf_unit_lines(IN OUT dwarf_reader *reader, IN const dwarf_unit *unit);
+void        dwarf_unit_call_files(IN OUT dwarf_reader *reader, IN const dwarf_unit *unit);
 void        dwarf_unit_functions(IN OUT dwarf_reader *reader, IN const dwarf_unit *unit);
 void        dwarf_unit_globals(IN OUT dwarf_reader *reader, IN const dwarf_unit *unit);
 void        dwarf_function_locals(IN OUT dwarf_reader *reader);

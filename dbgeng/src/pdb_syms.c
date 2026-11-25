@@ -35,6 +35,15 @@
 #define S_LPROC32_DPC_ID                0x1156u
 #define S_INLINESITE2                   0x115du
 
+#define BA_INVALID                      0u
+#define BA_CODE_OFFSET                  1u
+#define BA_CHANGE_CODE_OFFSET           3u
+#define BA_CHANGE_CODE_LENGTH           4u
+#define BA_CHANGE_FILE                  5u
+#define BA_CHANGE_LINE_OFFSET           6u
+#define BA_CHANGE_CODE_AND_LINE_OFFSET  11u
+#define BA_CHANGE_LENGTH_AND_OFFSET     12u
+
 #define LOCAL_IS_PARAM                  0x0001u
 #define REGISTER_REL_PARTIAL            0xfff1u
 #define SCOPE_DEPTH                     64u
@@ -54,6 +63,7 @@ typedef struct scope {
     uint16_t kind;
     uint64_t start;
     uint64_t end;
+    uint32_t site;
 } scope;
 
 typedef struct symbol_walk {
@@ -144,10 +154,28 @@ static void push_scope(IN OUT symbol_walk *walk, IN uint16_t kind, IN uint64_t s
         walk->scopes[walk->depth].kind = kind;
         walk->scopes[walk->depth].start = start;
         walk->scopes[walk->depth].end = end;
+        walk->scopes[walk->depth].site = SYM_NO_INLINE;
     }
     walk->depth++;
     if (is_inline(kind))
         walk->inline_depth++;
+}
+
+static bool var_owner(IN const symbol_walk *walk, OUT uint32_t *owner)
+{
+    uint32_t level;
+
+    *owner = 0;
+    if (!walk->inline_depth)
+        return true;
+    if (walk->depth > SCOPE_DEPTH)
+        return false;
+    for (level = walk->depth; level > 0; level--)
+        if (is_inline(walk->scopes[level - 1].kind)) {
+            *owner = SYM_VAR_OWNER(walk->scopes[level - 1].site);
+            return *owner != 0;
+        }
+    return false;
 }
 
 static bool add_var(IN OUT symbol_walk *walk, IN const char *name, IN size_t len, IN uint32_t type,
@@ -159,6 +187,8 @@ static bool add_var(IN OUT symbol_walk *walk, IN const char *name, IN size_t len
 
     builder = &walk->reader->builder;
     memset(&var, 0, sizeof var);
+    if (!var_owner(walk, &var.owner))
+        return false;
     var.name = symbuild_string(builder, name, len);
     var.type = pdb_type(walk->reader, type);
     var.flags = flags;
@@ -283,6 +313,167 @@ static void open_proc(IN OUT symbol_walk *walk, IN const uint8_t *data, IN uint3
     walk->first_var = reader->builder.var_count;
 }
 
+static bool next_annotation(IN const uint8_t *data, IN uint32_t len, IN OUT uint32_t *offset,
+                            OUT uint32_t *value)
+{
+    uint8_t first;
+
+    if (*offset >= len)
+        return false;
+    first = data[*offset];
+    if (!(first & 0x80)) {
+        *value = first;
+        *offset += 1;
+        return true;
+    }
+    if ((first & 0xc0) == 0x80) {
+        if (len - *offset < 2)
+            return false;
+        *value = (uint32_t)(first & 0x3f) << 8 | data[*offset + 1];
+        *offset += 2;
+        return true;
+    }
+    if ((first & 0xe0) == 0xc0) {
+        if (len - *offset < 4)
+            return false;
+        *value = (uint32_t)(first & 0x1f) << 24 | (uint32_t)data[*offset + 1] << 16 |
+                 (uint32_t)data[*offset + 2] << 8 | data[*offset + 3];
+        *offset += 4;
+        return true;
+    }
+    return false;
+}
+
+static int32_t signed_annotation(IN uint32_t value)
+{
+    return value & 1 ? -(int32_t)(value >> 1) : (int32_t)(value >> 1);
+}
+
+static void add_inline_range(IN OUT symbol_walk *walk, IN uint32_t site, IN uint32_t start,
+                             IN uint32_t end, IN int64_t line, IN uint32_t file_entry)
+{
+    uint64_t base;
+    uint32_t file;
+
+    if (end <= start)
+        return;
+    base = walk->reader->module->pub.base + walk->scopes[0].start;
+    symbuild_inline_range(&walk->reader->builder, site, base + start, base + end);
+    if (line <= 0 || line > UINT32_MAX)
+        return;
+    file = pdb_file(walk->reader, file_entry);
+    if (file == UINT32_MAX)
+        return;
+    symbuild_inline_line(&walk->reader->builder, base + start, base + end, (uint32_t)line, file,
+                         walk->inline_depth);
+}
+
+static uint32_t open_inline_site(IN OUT symbol_walk *walk, IN uint32_t id)
+{
+    const char *name;
+    size_t      name_len;
+    uint32_t    parent;
+    uint32_t    level;
+    uint32_t    site;
+
+    parent = SYM_NO_INLINE;
+    for (level = walk->depth - 1; level > 0 && parent == SYM_NO_INLINE; level--)
+        if (is_inline(walk->scopes[level - 1].kind))
+            parent = walk->scopes[level - 1].site;
+    if (!pdb_id_name(walk->reader, id, &name, &name_len)) {
+        name = "<inlined>";
+        name_len = strlen(name);
+    }
+    site = symbuild_inline(&walk->reader->builder, name, name_len, parent, walk->inline_depth);
+    walk->scopes[walk->depth - 1].site = site;
+    return site;
+}
+
+static void read_inline_site(IN OUT symbol_walk *walk, IN uint16_t kind, IN const uint8_t *data,
+                             IN uint32_t len)
+{
+    uint32_t offset;
+    uint32_t opcode;
+    uint32_t value;
+    uint32_t code_delta;
+    uint32_t file_entry;
+    uint32_t start_line;
+    uint32_t code;
+    uint32_t range_start;
+    uint32_t range_file;
+    uint32_t site;
+    int64_t  line;
+    int64_t  range_line;
+    bool     open;
+
+    offset = kind == S_INLINESITE2 ? 16u : 12u;
+    if (len < offset)
+        return;
+    site = open_inline_site(walk, read_u32(data + 8));
+    if (site == SYM_NO_INLINE)
+        return;
+    if (!pdb_inlinee_start(walk->reader, read_u32(data + 8), &file_entry, &start_line)) {
+        file_entry = UINT32_MAX;
+        start_line = 0;
+    }
+    line = start_line;
+    code = 0;
+    open = false;
+    range_start = 0;
+    range_line = 0;
+    range_file = 0;
+    while (next_annotation(data, len, &offset, &opcode) && opcode != BA_INVALID &&
+           next_annotation(data, len, &offset, &value)) {
+        switch (opcode) {
+            case BA_CODE_OFFSET:
+            case BA_CHANGE_CODE_OFFSET:
+            case BA_CHANGE_CODE_AND_LINE_OFFSET:
+                if (opcode == BA_CODE_OFFSET) {
+                    code = value;
+                } else if (opcode == BA_CHANGE_CODE_OFFSET) {
+                    code += value;
+                } else {
+                    code += value & 0xf;
+                    line += signed_annotation(value >> 4);
+                }
+                if (open)
+                    add_inline_range(walk, site, range_start, code, range_line, range_file);
+                open = true;
+                range_start = code;
+                range_line = line;
+                range_file = file_entry;
+                break;
+            case BA_CHANGE_CODE_LENGTH:
+                if (open)
+                    add_inline_range(walk, site, range_start, code + value, range_line,
+                                     range_file);
+                open = false;
+                code += value;
+                break;
+            case BA_CHANGE_LENGTH_AND_OFFSET:
+                if (!next_annotation(data, len, &offset, &code_delta))
+                    return;
+                code += code_delta;
+                if (open)
+                    add_inline_range(walk, site, range_start, code, range_line, range_file);
+                add_inline_range(walk, site, code, code + value, line, file_entry);
+                open = false;
+                code += value;
+                break;
+            case BA_CHANGE_FILE:
+                file_entry = value;
+                break;
+            case BA_CHANGE_LINE_OFFSET:
+                line += signed_annotation(value);
+                break;
+        }
+    }
+    if (open && walk->scopes[0].end > walk->scopes[0].start)
+        add_inline_range(walk, site, range_start,
+                         (uint32_t)(walk->scopes[0].end - walk->scopes[0].start), range_line,
+                         range_file);
+}
+
 static void classify_stack_var(IN symbol_walk *walk, IN OUT build_var *var)
 {
     const sym_location *location;
@@ -306,6 +497,7 @@ static bool described_elsewhere(IN const sym_builder *builder, IN uint32_t first
         return false;
     for (other = first; other < builder->var_count; other++)
         if (other != index && builder->vars[other].name == builder->vars[index].name &&
+            builder->vars[other].owner == builder->vars[index].owner &&
             !(builder->vars[other].flags & VAR_STACK_RELATIVE))
             return true;
     return false;
@@ -488,11 +680,17 @@ void pdb_module_symbols(IN OUT pdb_reader *reader, IN const uint8_t *symbols, IN
             push_scope(&walk, kind, start, start + read_u32(data + 8));
             continue;
         }
+        if (is_inline(kind)) {
+            push_scope(&walk, kind, 0, 0);
+            if (walk.func != NO_FUNC && walk.depth <= SCOPE_DEPTH)
+                read_inline_site(&walk, kind, data, len);
+            continue;
+        }
         if (opens_scope(kind)) {
             push_scope(&walk, kind, 0, 0);
             continue;
         }
-        if (walk.func == NO_FUNC || walk.inline_depth)
+        if (walk.func == NO_FUNC)
             continue;
         if (kind == S_FRAMEPROC)
             read_frameproc(&walk, data, len);

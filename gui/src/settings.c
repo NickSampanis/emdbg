@@ -95,7 +95,7 @@ void settings_sync(app_state *app)
     snprintf(app->sym_path, sizeof app->sym_path, "%s", sym);
     snprintf(app->src_path, sizeof app->src_path, "%s", src);
     snprintf(app->exe_path, sizeof app->exe_path, "%s", exe);
-    app->src_refresh = true;
+    app_views_dirty(app, true);
     igMarkIniSettingsDirty_Nil();
 }
 
@@ -118,7 +118,7 @@ void paths_dialog(app_state *app)
     igTextWrapped("Separate folders with ';'.");
     igSpacing();
     igTextUnformatted("Symbol folders", NULL);
-    igTextDisabled("searched for .ids / .pdb files (lds)");
+    igTextDisabled("searched for .ids / .pdb files (load)");
     igSetNextItemWidth(-1);
     igInputText("##sym", app->edit_sym_path, sizeof app->edit_sym_path, 0, NULL, NULL);
     igSpacing();
@@ -128,7 +128,7 @@ void paths_dialog(app_state *app)
     igInputText("##src", app->edit_src_path, sizeof app->edit_src_path, 0, NULL, NULL);
     igSpacing();
     igTextUnformatted("Executable folders", NULL);
-    igTextDisabled("module images (.efi .dll .exe .sys) for lds <file> <start> <end> and find");
+    igTextDisabled("module images (.efi .dll .exe .sys) for load <file> <start> <end> and find");
     igSetNextItemWidth(-1);
     igInputText("##exe", app->edit_exe_path, sizeof app->edit_exe_path, 0, NULL, NULL);
     igSpacing();

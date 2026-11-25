@@ -1,5 +1,6 @@
 #include "cmd.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,7 +16,10 @@
 #define ENUM_RECORD_SIZE     16u
 #define VAR_RECORD_SIZE      40u
 #define LOC_RECORD_SIZE      32u
-#define CFA_RECORD_SIZE      24u
+#define CALLER_SP_RECORD_SIZE      24u
+#define SPAN_RECORD_SIZE     16u
+#define IDNT_RECORD_SIZE     48u
+#define IDNT_GUID_SIZE       16u
 
 typedef struct ids_section {
     const uint8_t *data;
@@ -307,7 +311,7 @@ static dbg_status read_vars(IN ids_reader *reader, IN const char *tag, OUT sym_v
     return DBG_OK;
 }
 
-static dbg_status read_cfas(IN OUT ids_reader *reader)
+static dbg_status read_caller_sps(IN OUT ids_reader *reader)
 {
     ids_section    section;
     sym_module    *module;
@@ -316,22 +320,102 @@ static dbg_status read_cfas(IN OUT ids_reader *reader)
     dbg_status     status;
 
     module = reader->module;
-    status = find_section(reader, "CFA ", CFA_RECORD_SIZE, &section);
+    status = find_section(reader, "CFA ", CALLER_SP_RECORD_SIZE, &section);
     if (status != DBG_OK)
         return status;
     if (section.count > UINT32_MAX)
         return corrupt(reader, "too many frame rules");
-    module->cfas = alloc_array(section.count, sizeof *module->cfas);
-    if (!module->cfas)
+    module->caller_sps = alloc_array(section.count, sizeof *module->caller_sps);
+    if (!module->caller_sps)
         return DBG_E_NOMEM;
-    module->cfa_count = (uint32_t)section.count;
+    module->caller_sp_count = (uint32_t)section.count;
     for (index = 0; index < section.count; index++) {
         record = record_at(&section, index);
-        module->cfas[index].start = read_u64(record);
-        module->cfas[index].reg = register_at(reader, read_u32(record + 8));
-        module->cfas[index].offset = (int64_t)read_u64(record + 16);
+        module->caller_sps[index].start = read_u64(record);
+        module->caller_sps[index].reg = register_at(reader, read_u32(record + 8));
+        module->caller_sps[index].offset = (int64_t)read_u64(record + 16);
     }
     return DBG_OK;
+}
+
+static dbg_status read_span(IN OUT ids_reader *reader)
+{
+    ids_section    section;
+    sym_module    *module;
+    const uint8_t *record;
+    uint64_t       base;
+    dbg_status     status;
+
+    module = reader->module;
+    base = module->bias;
+    status = find_section(reader, "SPAN", SPAN_RECORD_SIZE, &section);
+    if (status != DBG_OK || !section.count)
+        return status;
+    record = record_at(&section, 0);
+    if (read_u64(record + 8) <= read_u64(record))
+        return corrupt(reader, "SPAN");
+    module->pub.base = base + read_u64(record);
+    module->pub.end = base + read_u64(record + 8);
+    return DBG_OK;
+}
+
+static dbg_status read_identity(IN OUT ids_reader *reader)
+{
+    ids_section    section;
+    sym_module    *module;
+    const uint8_t *record;
+    dbg_status     status;
+
+    module = reader->module;
+    status = find_section(reader, "IDNT", IDNT_RECORD_SIZE, &section);
+    if (status != DBG_OK || !section.count)
+        return status;
+    record = record_at(&section, 0);
+    module->image_fingerprint = read_u64(record + 8);
+    module->has_image_fingerprint = module->image_fingerprint != 0;
+    if ((record[0] == DBG_IMAGE_PE || record[0] == DBG_IMAGE_TE) && record[1] == IDNT_GUID_SIZE) {
+        memcpy(module->pdb_guid, record + 16, IDNT_GUID_SIZE);
+        module->pdb_age = read_u32(record + 4);
+        module->has_pdb_id = true;
+    }
+    return DBG_OK;
+}
+
+bool ids_file_fingerprint(IN const char *path, OUT uint64_t *fingerprint)
+{
+    uint8_t  header[IDS_HEADER_SIZE];
+    uint8_t  entry[IDS_DIRECTORY_ENTRY];
+    uint8_t  record[IDNT_RECORD_SIZE];
+    uint64_t offset;
+    uint32_t count;
+    uint32_t index;
+    FILE    *file;
+    bool     found;
+
+    found = false;
+    *fingerprint = 0;
+    file = fopen(path, "rb");
+    if (!file)
+        return false;
+    if (fread(header, 1, sizeof header, file) == sizeof header &&
+        !memcmp(header, IDS_MAGIC, 4) && read_u32(header + 4) == IDS_VERSION_SECTIONS) {
+        count = read_u32(header + 8);
+        for (index = 0; index < count && index < IDS_MAX_SECTIONS && !found; index++) {
+            if (fread(entry, 1, sizeof entry, file) != sizeof entry)
+                break;
+            if (memcmp(entry, "IDNT", 4) || read_u32(entry + 4) < IDNT_RECORD_SIZE ||
+                read_u64(entry + 16) < IDNT_RECORD_SIZE)
+                continue;
+            offset = read_u64(entry + 8);
+            found = offset <= 0x7fffffffu && fseek(file, (long)offset, SEEK_SET) == 0 &&
+                    fread(record, 1, sizeof record, file) == sizeof record;
+        }
+    }
+    fclose(file);
+    if (!found)
+        return false;
+    *fingerprint = read_u64(record + 8);
+    return *fingerprint != 0;
 }
 
 static dbg_status read_funcs(IN OUT ids_reader *reader)
@@ -363,8 +447,8 @@ static dbg_status read_funcs(IN OUT ids_reader *reader)
         func->type = read_u32(record + 20);
         func->first_var = read_u32(record + 24);
         func->var_count = read_u32(record + 28);
-        func->first_cfa = read_u32(record + 32);
-        func->cfa_count = read_u32(record + 36);
+        func->first_caller_sp = read_u32(record + 32);
+        func->caller_sp_count = read_u32(record + 36);
         if (func->end <= func->start)
             func->end = func->start + 1;
         if (func->type >= module->pub.type_count)
@@ -373,9 +457,9 @@ static dbg_status read_funcs(IN OUT ids_reader *reader)
             func->first_var = 0;
             func->var_count = 0;
         }
-        if (!range_ok(func->first_cfa, func->cfa_count, module->cfa_count)) {
-            func->first_cfa = 0;
-            func->cfa_count = 0;
+        if (!range_ok(func->first_caller_sp, func->caller_sp_count, module->caller_sp_count)) {
+            func->first_caller_sp = 0;
+            func->caller_sp_count = 0;
         }
         module->pub.function_count++;
     }
@@ -453,10 +537,14 @@ dbg_status ids_parse_v2(IN dbg_ctx *dbg, IN OUT sym_module *module, IN const uin
     if (status == DBG_OK)
         status = read_vars(&reader, "GVAR", &module->globals, &module->pub.global_count);
     if (status == DBG_OK)
-        status = read_cfas(&reader);
+        status = read_caller_sps(&reader);
     if (status == DBG_OK)
         status = read_funcs(&reader);
     if (status == DBG_OK)
         status = read_lines(&reader);
+    if (status == DBG_OK)
+        status = read_span(&reader);
+    if (status == DBG_OK)
+        status = read_identity(&reader);
     return status;
 }

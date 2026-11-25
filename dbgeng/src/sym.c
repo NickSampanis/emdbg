@@ -8,9 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define IDS_MAGIC        "EIDS"
 #define IDS_VERSION      1u
-#define IDS_VERSION_SECTIONS 2u
 #define IDS_NAME_SIZE    64u
 #define IDS_PATH_SIZE    260u
 #define IDS_HEADER_SIZE  (4u + 4u + 8u + 8u + IDS_PATH_SIZE)
@@ -71,15 +69,6 @@ static const char *base_name(IN const char *path)
         if (is_separator(*cursor) || *cursor == ':')
             name = cursor + 1;
     return name;
-}
-
-static bool names_equal(IN const char *left, IN const char *right)
-{
-    while (*left && tolower((unsigned char)*left) == tolower((unsigned char)*right)) {
-        left++;
-        right++;
-    }
-    return *left == '\0' && *right == '\0';
 }
 
 static bool names_equal_len(IN const char *name, IN const char *text, IN size_t len)
@@ -253,6 +242,8 @@ static void module_free(IN OUT sym_module *module)
     free((void *)module->globals_by_name);
     free(module->lines);
     free(module->funcs);
+    free(module->inlines);
+    free(module->inline_ranges);
     free(module->names);
     free(module->strings);
     free(module->types);
@@ -261,7 +252,7 @@ static void module_free(IN OUT sym_module *module)
     free(module->vars);
     free(module->globals);
     free(module->locations);
-    free(module->cfas);
+    free(module->caller_sps);
     cfi_free(module->cfi);
     free(module->expr_bytes);
     free(module->exprs);
@@ -492,8 +483,7 @@ static dbg_status module_insert(IN OUT dbg_ctx *dbg, IN sym_module *module)
     index = 0;
     while (index < dbg->module_count) {
         existing = &dbg->modules[index];
-        if (names_equal(existing->name, module->name) ||
-            (module->pub.base < existing->pub.end && existing->pub.base < module->pub.end)) {
+        if (module->pub.base < existing->pub.end && existing->pub.base < module->pub.end) {
             dbg_out(dbg, DBG_OUT_NORMAL, "unloading %s\n", existing->name);
             module_free(existing);
             memmove(existing, existing + 1,
@@ -586,6 +576,13 @@ static void module_rebase(IN OUT sym_module *module, IN uint64_t base)
         module->lines[index].start += base;
         module->lines[index].end += base;
     }
+    for (index = 0; index < module->inline_range_count; index++) {
+        module->inline_ranges[index].start += base;
+        module->inline_ranges[index].end += base;
+    }
+    for (index = 0; index < module->inline_count; index++)
+        if (module->inlines[index].entry != UINT64_MAX)
+            module->inlines[index].entry += base;
     module->pub.base += base;
     module->pub.end += base;
     module->bias += base;
@@ -685,7 +682,7 @@ static void check_elf_match(IN OUT dbg_ctx *dbg, IN const sym_module *module)
 
     size = 0;
     relocated = NULL;
-    if (!module->is_elf || dbg->state != DBG_STATE_STOPPED)
+    if (!module->is_elf || !dbg_cpu_stopped(dbg, dbg->cpu))
         return;
     data = sym_read_file(module->symbol_file, &size);
     if (!data)
@@ -699,15 +696,58 @@ static void check_elf_match(IN OUT dbg_ctx *dbg, IN const sym_module *module)
     free(data);
 }
 
+static dbg_status check_image_match(IN OUT dbg_ctx *dbg, IN uint64_t base,
+                                    IN OUT sym_module *module, OUT bool *reported)
+{
+    sym_module replacement;
+    char       path[DBG_FIND_PATH];
+    uint64_t   image_addr;
+    uint64_t   fingerprint;
+    dbg_status status;
+
+    *reported = false;
+    if (!module->has_image_fingerprint || !module->pub.function_count)
+        return DBG_OK;
+    image_addr = module->funcs[0].start;
+    if (!image_fingerprint(dbg, image_addr, &fingerprint) ||
+        fingerprint == module->image_fingerprint)
+        return DBG_OK;
+    *reported = true;
+    if (!image_find_ids(dbg, fingerprint, path, sizeof path) ||
+        paths_equal(path, module->symbol_file)) {
+        dbg_out(dbg, DBG_OUT_ERROR,
+                "warning: %s was made from a different build than the image at %016" PRIx64
+                " and no .ids in the symbol or executable folders matches it: names and lines "
+                "may be wrong\n", module->symbol_file, image_addr);
+        return DBG_OK;
+    }
+    dbg_out(dbg, DBG_OUT_NORMAL,
+            "%s was made from a different build than the image at %016" PRIx64
+            ", loading %s, which matches it\n", module->symbol_file, image_addr, path);
+    status = module_parse(dbg, path, base, &replacement);
+    if (status != DBG_OK)
+        return status;
+    module_free(module);
+    *module = replacement;
+    return DBG_OK;
+}
+
 dbg_status dbg_sym_load(IN OUT dbg_ctx *dbg, IN const char *file, IN uint64_t base)
 {
     sym_module module;
+    bool       reported;
     dbg_status status;
 
     status = module_parse(dbg, file, base, &module);
     if (status != DBG_OK)
         return status;
-    check_pdb_match(dbg, &module);
+    status = check_image_match(dbg, base, &module, &reported);
+    if (status != DBG_OK) {
+        module_free(&module);
+        return status;
+    }
+    if (!reported)
+        check_pdb_match(dbg, &module);
     check_elf_match(dbg, &module);
     return module_add(dbg, &module);
 }
@@ -745,6 +785,8 @@ static char *find_image_file(IN const dbg_ctx *dbg, IN const sym_module *module)
 
 bool paging_enabled(IN const dbg_ctx *dbg)
 {
+    if (dbg->space == DBG_SPACE_GUEST)
+        return true;
     if (!(dbg->regs.valid & EM_RB_BIT(EM_RB_X86_CTRL)))
         return false;
     return (dbg->regs.ctrl.cr0 & CR0_PG) != 0;
@@ -840,7 +882,7 @@ dbg_status dbg_sym_scan(IN OUT dbg_ctx *dbg, IN const char *file, IN uint64_t st
 
     size = 0;
     base_count = 0;
-    if (dbg->state != DBG_STATE_STOPPED)
+    if (!dbg_cpu_stopped(dbg, dbg->cpu))
         return dbg->state == DBG_STATE_DISCONNECTED ? DBG_E_DISCONNECTED : DBG_E_RUNNING;
     if (end < start)
         return DBG_E_BADARG;
@@ -851,7 +893,7 @@ dbg_status dbg_sym_scan(IN OUT dbg_ctx *dbg, IN const char *file, IN uint64_t st
     if (module.is_elf) {
         dbg_out(dbg, DBG_OUT_ERROR,
                 "%s: scanning a range is for PE images; for an ELF use find <addr> .elf, or "
-                "lds %s <bias>\n", module.symbol_file, module.name);
+                "load %s <bias>\n", module.symbol_file, module.name);
         module_free(&module);
         return DBG_E_BADARG;
     }
@@ -890,7 +932,7 @@ dbg_status dbg_sym_scan(IN OUT dbg_ctx *dbg, IN const char *file, IN uint64_t st
         if (base_count == 0)
             dbg_out(dbg, DBG_OUT_ERROR, "%s: not found in the range\n", module.name);
         for (index = 0; index < base_count; index++)
-            dbg_out(dbg, DBG_OUT_NORMAL, "lds %s %08" PRIx64 "\n", module.name,
+            dbg_out(dbg, DBG_OUT_NORMAL, "load %s %08" PRIx64 "\n", module.name,
                     bases[index]);
         status = DBG_E_BADARG;
     }
@@ -983,6 +1025,20 @@ const char *dbg_get_src_path(IN const dbg_ctx *dbg)
     return dbg->src_path ? dbg->src_path : "";
 }
 
+dbg_status dbg_sym_unload(IN OUT dbg_ctx *dbg, IN int index)
+{
+    sym_module *module;
+
+    if (index < 0 || index >= dbg->module_count)
+        return DBG_E_BADARG;
+    module = &dbg->modules[index];
+    dbg_out(dbg, DBG_OUT_NORMAL, "unloading %s\n", module->name);
+    module_free(module);
+    memmove(module, module + 1, (size_t)(dbg->module_count - index - 1) * sizeof *module);
+    dbg->module_count--;
+    return DBG_OK;
+}
+
 int dbg_module_count(IN const dbg_ctx *dbg)
 {
     return dbg->module_count;
@@ -1001,6 +1057,8 @@ static int module_index_at(IN const dbg_ctx *dbg, IN uint64_t addr)
     int high;
     int middle;
 
+    if (dbg->space == DBG_SPACE_GUEST)
+        return -1;
     low = 0;
     high = dbg->module_count;
     while (low < high) {
@@ -1055,6 +1113,72 @@ static const sym_line *line_at(IN const sym_module *module, IN uint64_t addr)
     return &module->lines[low - 1];
 }
 
+const sym_inline_range *sym_inline_range_at(IN const sym_module *module, IN uint64_t addr)
+{
+    uint32_t low;
+    uint32_t high;
+    uint32_t middle;
+
+    low = 0;
+    high = module->inline_range_count;
+    while (low < high) {
+        middle = low + (high - low) / 2;
+        if (module->inline_ranges[middle].start <= addr)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    if (low == 0 || addr >= module->inline_ranges[low - 1].end)
+        return NULL;
+    return &module->inline_ranges[low - 1];
+}
+
+uint32_t sym_inline_at(IN const sym_module *module, IN uint64_t addr)
+{
+    const sym_inline_range *range;
+
+    range = sym_inline_range_at(module, addr);
+    return range ? range->site : SYM_NO_INLINE;
+}
+
+uint32_t sym_inline_level(IN const sym_module *module, IN uint64_t addr, IN uint32_t level)
+{
+    uint32_t site;
+    uint32_t step;
+
+    site = sym_inline_at(module, addr);
+    for (step = 0; step < level && site != SYM_NO_INLINE; step++)
+        site = module->inlines[site].parent;
+    return site;
+}
+
+uint32_t sym_inline_depth(IN const sym_module *module, IN uint64_t addr)
+{
+    uint32_t site;
+    uint32_t depth;
+
+    depth = 0;
+    for (site = sym_inline_at(module, addr); site != SYM_NO_INLINE && depth < module->inline_count;
+         site = module->inlines[site].parent)
+        depth++;
+    return depth;
+}
+
+static uint32_t frame_site(IN const sym_module *module, IN uint64_t lookup, IN uint32_t level,
+                           OUT uint32_t *callee)
+{
+    uint32_t site;
+    uint32_t step;
+
+    site = sym_inline_at(module, lookup);
+    *callee = SYM_NO_INLINE;
+    for (step = 0; step < level && site != SYM_NO_INLINE; step++) {
+        *callee = site;
+        site = module->inlines[site].parent;
+    }
+    return site;
+}
+
 bool dbg_sym_name(IN const dbg_ctx *dbg, IN uint64_t addr, OUT dbg_symbol *symbol)
 {
     const sym_module *module;
@@ -1097,6 +1221,25 @@ static int compare_name_text(IN const char *name, IN const char *text, IN size_t
     return name[len] ? 1 : 0;
 }
 
+static bool inline_addr(IN const sym_module *module, IN const char *name, IN size_t len,
+                        OUT uint64_t *addr)
+{
+    const sym_inline *site;
+    uint64_t          lowest;
+    uint32_t          index;
+
+    lowest = UINT64_MAX;
+    for (index = 0; index < module->inline_count; index++) {
+        site = &module->inlines[index];
+        if (site->entry < lowest && !compare_name_text(site->name, name, len))
+            lowest = site->entry;
+    }
+    if (lowest == UINT64_MAX)
+        return false;
+    *addr = lowest;
+    return true;
+}
+
 static bool func_addr(IN const sym_module *module, IN const char *name, IN size_t len,
                       OUT uint64_t *addr)
 {
@@ -1119,7 +1262,7 @@ static bool func_addr(IN const sym_module *module, IN const char *name, IN size_
         else
             high = middle;
     }
-    return false;
+    return inline_addr(module, name, len, addr);
 }
 
 bool dbg_sym_addr(IN const dbg_ctx *dbg, IN const char *name, IN size_t len, OUT uint64_t *addr)
@@ -1128,13 +1271,22 @@ bool dbg_sym_addr(IN const dbg_ctx *dbg, IN const char *name, IN size_t len, OUT
     const char       *bang;
     size_t            module_len;
     int               index;
+    int               found;
+    int               current;
 
+    if (dbg->space == DBG_SPACE_GUEST)
+        return false;
     bang = memchr(name, '!', len);
     module_len = bang ? (size_t)(bang - name) : len;
-    for (index = 0; index < dbg->module_count; index++) {
-        module = &dbg->modules[index];
-        if (!names_equal_len(module->name, name, module_len))
-            continue;
+    current = module_index_at(dbg, dbg_pc(dbg));
+    found = -1;
+    if (current >= 0 && names_equal_len(dbg->modules[current].name, name, module_len))
+        found = current;
+    for (index = 0; index < dbg->module_count && found < 0; index++)
+        if (names_equal_len(dbg->modules[index].name, name, module_len))
+            found = index;
+    if (found >= 0) {
+        module = &dbg->modules[found];
         if (!bang || bang + 1 == name + len) {
             *addr = module->pub.base;
             return true;
@@ -1143,6 +1295,8 @@ bool dbg_sym_addr(IN const dbg_ctx *dbg, IN const char *name, IN size_t len, OUT
     }
     if (bang)
         return false;
+    if (current >= 0 && func_addr(&dbg->modules[current], name, len, addr))
+        return true;
     for (index = 0; index < dbg->module_count; index++)
         if (func_addr(&dbg->modules[index], name, len, addr))
             return true;
@@ -1236,6 +1390,7 @@ bool dbg_source_at(IN dbg_ctx *dbg, IN uint64_t addr, OUT dbg_source *source)
     sym_file       *file;
     const sym_func *func;
     const sym_line *line;
+    uint32_t        site;
     int             index;
 
     index = module_index_at(dbg, addr);
@@ -1247,13 +1402,82 @@ bool dbg_source_at(IN dbg_ctx *dbg, IN uint64_t addr, OUT dbg_source *source)
         return false;
     file = &module->files[line->file];
     func = func_at(module, addr);
+    site = sym_inline_at(module, addr);
     source->module = module->name;
-    source->function = func ? func->name : NULL;
+    source->function = site != SYM_NO_INLINE ? module->inlines[site].name
+                                             : func ? func->name : NULL;
     source->file = file_path(dbg, file);
     source->file_found = file->resolved != NULL;
     source->line = line->line;
     source->start = line->start;
     source->end = line->end;
+    return true;
+}
+
+bool dbg_frame_source(IN dbg_ctx *dbg, IN const dbg_frame *frame, OUT dbg_source *source)
+{
+    sym_module     *module;
+    sym_file       *file;
+    const sym_func *func;
+    uint64_t        lookup;
+    uint32_t        site;
+    uint32_t        callee;
+    int             index;
+
+    lookup = frame->is_caller ? frame->pc - 1 : frame->pc;
+    if (!frame->inline_level)
+        return dbg_source_at(dbg, lookup, source);
+    index = module_index_at(dbg, lookup);
+    if (index < 0)
+        return false;
+    module = &dbg->modules[index];
+    site = frame_site(module, lookup, frame->inline_level, &callee);
+    if (callee == SYM_NO_INLINE || module->inlines[callee].call_file >= module->file_count)
+        return false;
+    file = &module->files[module->inlines[callee].call_file];
+    func = func_at(module, lookup);
+    source->module = module->name;
+    source->function = site != SYM_NO_INLINE ? module->inlines[site].name
+                                             : func ? func->name : NULL;
+    source->file = file_path(dbg, file);
+    source->file_found = file->resolved != NULL;
+    source->line = module->inlines[callee].call_line;
+    source->start = lookup;
+    source->end = lookup + 1;
+    return true;
+}
+
+bool dbg_pc_source(IN dbg_ctx *dbg, IN uint16_t cpu, IN uint64_t pc, OUT dbg_source *source)
+{
+    dbg_frame frame;
+
+    memset(&frame, 0, sizeof frame);
+    frame.pc = pc;
+    frame.inline_level = step_inline_skip_at(dbg, cpu, pc);
+    frame.is_inline = frame.inline_level != 0;
+    return dbg_frame_source(dbg, &frame, source);
+}
+
+bool dbg_frame_format(IN const dbg_ctx *dbg, IN const dbg_frame *frame, OUT char *buf,
+                      IN size_t cap)
+{
+    const sym_module *module;
+    uint64_t          lookup;
+    uint32_t          site;
+    uint32_t          callee;
+    int               index;
+
+    if (!frame->is_inline)
+        return dbg_sym_format(dbg, frame->pc, buf, cap);
+    lookup = frame->is_caller ? frame->pc - 1 : frame->pc;
+    index = module_index_at(dbg, lookup);
+    if (index < 0)
+        return false;
+    module = &dbg->modules[index];
+    site = frame_site(module, lookup, frame->inline_level, &callee);
+    if (site == SYM_NO_INLINE)
+        return dbg_sym_format(dbg, frame->pc, buf, cap);
+    snprintf(buf, cap, "%s!%s [inlined]", module->name, module->inlines[site].name);
     return true;
 }
 
@@ -1275,27 +1499,40 @@ static const sym_line *first_line_from(IN const sym_file *source, IN uint32_t li
     return low < source->by_line_count ? source->by_line[low] : NULL;
 }
 
-dbg_status dbg_line_addr(IN OUT dbg_ctx *dbg, IN const char *file, IN uint32_t line,
-                         OUT uint64_t *addr)
+static const sym_line *module_line_addr(IN dbg_ctx *dbg, IN int module_index,
+                                        IN const char *file, IN uint32_t line,
+                                        IN const sym_line *best)
 {
     const sym_line *entry;
-    const sym_line *best;
     sym_file       *source;
-    int             module_index;
     uint32_t        file_index;
 
-    best = NULL;
-    for (module_index = 0; module_index < dbg->module_count; module_index++) {
-        for (file_index = 0; file_index < dbg->modules[module_index].file_count; file_index++) {
-            source = &dbg->modules[module_index].files[file_index];
-            if (!paths_equal(file, source->path) && !paths_equal(file, file_path(dbg, source)))
-                continue;
-            entry = first_line_from(source, line);
-            if (entry && (!best || entry->line < best->line ||
-                          (entry->line == best->line && entry->start < best->start)))
-                best = entry;
-        }
+    for (file_index = 0; file_index < dbg->modules[module_index].file_count; file_index++) {
+        source = &dbg->modules[module_index].files[file_index];
+        if (!paths_equal(file, source->path) && !paths_equal(file, file_path(dbg, source)))
+            continue;
+        entry = first_line_from(source, line);
+        if (entry && (!best || entry->line < best->line ||
+                      (entry->line == best->line && entry->start < best->start)))
+            best = entry;
     }
+    return best;
+}
+
+dbg_status dbg_line_addr(IN OUT dbg_ctx *dbg, IN const char *file, IN uint32_t line,
+                         IN uint64_t near_addr, OUT uint64_t *addr)
+{
+    const sym_line *best;
+    int             module_index;
+    int             near_index;
+
+    best = NULL;
+    near_index = near_addr ? module_index_at(dbg, near_addr) : -1;
+    if (near_index >= 0)
+        best = module_line_addr(dbg, near_index, file, line, NULL);
+    if (!best)
+        for (module_index = 0; module_index < dbg->module_count; module_index++)
+            best = module_line_addr(dbg, module_index, file, line, best);
     if (!best)
         return DBG_E_BADARG;
     *addr = best->start;

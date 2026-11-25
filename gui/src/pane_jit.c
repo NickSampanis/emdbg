@@ -70,7 +70,7 @@ static void block_header(const jit_block *b)
     igSeparatorText(text);
 }
 
-static void block_table(app_state *app, const jit_block *b, int block_index, uint64_t pc)
+static void block_table(cpu_view *view, const jit_block *b, int block_index, uint64_t pc)
 {
     ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit;
     const jit_row  *r;
@@ -101,13 +101,13 @@ static void block_table(app_state *app, const jit_block *b, int block_index, uin
             /* Continuation rows keep a (transparent) label so the whole row
              * stays clickable. */
             igPushStyleColor_U32(ImGuiCol_Text, first ? COL_ADDR : 0);
-            if (igSelectable_Bool(addr, r->guest_addr == app->selected,
+            if (igSelectable_Bool(addr, r->guest_addr == view->selected,
                                   ImGuiSelectableFlags_SpanAllColumns, v2(0, 0)))
-                app_select(app, r->guest_addr, PANE_JIT);
+                view_select(view, r->guest_addr, PANE_JIT);
             igPopStyleColor(1);
             igPopID();
 
-            if ((app->scroll_mask & PANE_JIT) && first && r->guest_addr == app->selected)
+            if ((view->scroll_mask & PANE_JIT) && first && r->guest_addr == view->selected)
                 igSetScrollHereY(0.3f);
 
             igTableSetColumnIndex(1);
@@ -125,25 +125,21 @@ static void block_table(app_state *app, const jit_block *b, int block_index, uin
     igPopID();
 }
 
-void pane_jit(app_state *app)
+void pane_jit(app_state *app, cpu_view *view)
 {
-    const em_hello_rep *target;
-    const em_x86_regs  *regs;
-    uint64_t            pc;
-    int                 i;
+    uint64_t pc;
+    int      i;
 
     if (!app->show_jit)
         return;
-    if (!igBegin(WIN_JIT, &app->show_jit, 0)) {
+    if (!pane_begin(app, view, WIN_JIT, PANE_JIT, &app->show_jit)) {
         igEnd();
-        app->scroll_mask &= ~PANE_JIT;
+        view->scroll_mask &= ~PANE_JIT;
         return;
     }
 
-    target = app->dbg ? dbg_target(app->dbg) : NULL;
-    regs = app->dbg ? dbg_regs(app->dbg) : NULL;
-    pc = regs ? regs->core.rip : 0;
-    if (target && (target->features & EM_FEAT_JIT))
+    pc = view->have_last ? view->pc : 0;
+    if (app->dbg && dbg_target_has_jit(app->dbg))
         igTextDisabled("The target has a JIT, but dbgeng cannot query it yet. Sample data:");
     else
         igTextDisabled("Sample data: the target reports no JIT, and JIT queries are not in "
@@ -152,9 +148,9 @@ void pane_jit(app_state *app)
     igBeginChild_Str("blocks", v2(0, 0), 0, 0);
     for (i = 0; i < (int)(sizeof sample_blocks / sizeof sample_blocks[0]); i++) {
         block_header(&sample_blocks[i]);
-        block_table(app, &sample_blocks[i], i, pc);
+        block_table(view, &sample_blocks[i], i, pc);
     }
     igEndChild();
-    app->scroll_mask &= ~PANE_JIT;
+    view->scroll_mask &= ~PANE_JIT;
     igEnd();
 }

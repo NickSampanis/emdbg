@@ -117,8 +117,8 @@ static bool read_memory(IN OUT expr_machine *machine, IN uint64_t addr, IN uint3
 
 static bool frame_base(IN OUT expr_machine *machine, OUT uint64_t *base)
 {
-    if (machine->expr->frame_kind == FRAME_BASE_CFA) {
-        if (!machine->env->cfa(machine->env->user, base))
+    if (machine->expr->frame_kind == FRAME_BASE_CALLER_SP) {
+        if (!machine->env->caller_sp(machine->env->user, base))
             return fail(machine, "the frame of this function is unknown");
         return true;
     }
@@ -378,7 +378,7 @@ static bool step(IN OUT expr_machine *machine, IN uint8_t op)
             return frame_base(machine, &value) &&
                    push(machine, value + (uint64_t)dwarf_sleb(&machine->cursor));
         case DW_OP_call_frame_cfa:
-            if (!machine->env->cfa(machine->env->user, &value))
+            if (!machine->env->caller_sp(machine->env->user, &value))
                 return fail(machine, "the frame of this function is unknown");
             return push(machine, value);
         case DW_OP_addr:

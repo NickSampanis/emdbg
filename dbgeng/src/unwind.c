@@ -66,6 +66,16 @@ int unwind_gpr(IN const char *name, OUT uint8_t *shift, OUT uint8_t *size)
     return -1;
 }
 
+const char *unwind_gpr_name(IN uint8_t index)
+{
+    uint32_t alias;
+
+    for (alias = 0; alias < sizeof gpr_aliases / sizeof gpr_aliases[0]; alias++)
+        if (gpr_aliases[alias].index == index && gpr_aliases[alias].size == 8)
+            return gpr_aliases[alias].name;
+    return "?";
+}
+
 static int gpr_index(IN const char *name)
 {
     uint8_t shift;
@@ -374,7 +384,7 @@ static bool epilog_rule(IN const uint8_t *code, IN uint32_t len, IN OUT unwind_r
     if (base < 0)
         return false;
     rule->base = (uint8_t)base;
-    rule->offset = epilog.cfa_offset;
+    rule->offset = epilog.caller_sp_offset;
     for (index = 0; index < epilog.pop_count; index++) {
         reg = gpr_index(epilog.pops[index]);
         if (reg >= 0)
@@ -383,7 +393,7 @@ static bool epilog_rule(IN const uint8_t *code, IN uint32_t len, IN OUT unwind_r
     return true;
 }
 
-bool unwind_rule(IN OUT dbg_ctx *dbg, IN uint64_t pc, IN uint64_t lookup, OUT unwind_result *rule)
+bool frame_unwind(IN OUT dbg_ctx *dbg, IN uint64_t pc, IN uint64_t lookup, OUT unwind_result *rule)
 {
     const sym_module *module;
     pdata_image      *image;
@@ -393,12 +403,14 @@ bool unwind_rule(IN OUT dbg_ctx *dbg, IN uint64_t pc, IN uint64_t lookup, OUT un
     bool              covered;
     bool              found;
 
+    /* DWARF CFI: look up the row for lookup in the module's .debug_frame / .eh_frame table. */
     module = sym_module_at(dbg, lookup);
     if (module && module->cfi) {
-        found = cfi_unwind_rule(module, lookup, rule, &covered);
+        found = frame_cfi_unwind(module, lookup, rule, &covered);
         if (covered)
             return found && rule->base < UNWIND_GPRS;
     }
+    /* Windows x64: needs the PE image's .pdata in target memory, exists only in LONGMODE. */
     memset(rule, 0, sizeof *rule);
     rule->base = UNWIND_GPR_SP;
     if (dbg->mode != DBG_MODE_LONG64)
@@ -406,17 +418,38 @@ bool unwind_rule(IN OUT dbg_ctx *dbg, IN uint64_t pc, IN uint64_t lookup, OUT un
     image = image_for(dbg, lookup);
     if (!image || !image->count)
         return false;
+    /* Epilog: .xdata only describes the prolog, so if pc is in an epilog (add rsp / pops / ret),
+     * decode the remaining instructions instead. */
     if (read_target(dbg, pc, code, sizeof code)) {
-        bp_hide(dbg, pc, code, sizeof code);
         if (epilog_rule(code, sizeof code, rule))
             return true;
         memset(rule, 0, sizeof *rule);
         rule->base = UNWIND_GPR_SP;
     }
+    /* .pdata / .xdata: find the function's RUNTIME_FUNCTION entry and apply the unwind codes for
+     * the part of the prolog that already ran. No entry means a leaf function:
+     * caller sp = rsp + 8. */
     rva = (uint32_t)(lookup - image->base);
     entry = find_entry(image, rva);
     if (entry && !apply_codes(dbg, image, read_u32(entry + 8), rva - read_u32(entry), rule))
         return false;
     rule->offset += 8;
     return rule->base < UNWIND_GPRS;
+}
+
+bool unwind_function_start(IN OUT dbg_ctx *dbg, IN uint64_t lookup, OUT uint64_t *start)
+{
+    pdata_image   *image;
+    const uint8_t *entry;
+
+    if (dbg->mode != DBG_MODE_LONG64)
+        return false;
+    image = image_for(dbg, lookup);
+    if (!image || !image->count)
+        return false;
+    entry = find_entry(image, (uint32_t)(lookup - image->base));
+    if (!entry)
+        return false;
+    *start = image->base + read_u32(entry);
+    return true;
 }

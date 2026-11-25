@@ -37,7 +37,7 @@ static int index_of(IN const dbg_ctx *dbg, IN uint32_t id)
     return -1;
 }
 
-bp_entry *bp_by_id(IN dbg_ctx *dbg, IN uint32_t id)
+static bp_entry *bp_by_id(IN dbg_ctx *dbg, IN uint32_t id)
 {
     int index;
 
@@ -45,22 +45,147 @@ bp_entry *bp_by_id(IN dbg_ctx *dbg, IN uint32_t id)
     return index < 0 ? NULL : &dbg->bps[index];
 }
 
-bp_entry *bp_exec_at(IN dbg_ctx *dbg, IN uint64_t addr)
+bp_entry *bp_find_space(IN const dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type, IN uint8_t space)
 {
     int index;
 
     for (index = lower_bound(dbg, addr);
          index < dbg->bp_count && dbg->bps[index].pub.addr == addr; index++)
-        if (dbg->bps[index].pub.type == EM_BP_EXEC && dbg->bps[index].pub.planted)
+        if (dbg->bps[index].pub.type == type && dbg->bps[index].pub.space == space)
             return &dbg->bps[index];
-    if (dbg->temp_bp.pub.planted && dbg->temp_bp.pub.addr == addr)
-        return &dbg->temp_bp;
     return NULL;
 }
 
-static bool stub_hit(IN const bp_entry *entry, IN uint8_t reason, IN uint64_t addr)
+bp_entry *bp_find(IN const dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type)
 {
-    if (!entry->pub.planted || entry->impl != BP_IMPL_STUB)
+    return bp_find_space(dbg, addr, type, dbg->space);
+}
+
+static bool cpu_self_or_all(IN const bp_entry *entry, IN uint16_t cpu)
+{
+    return entry->pub.cpu == EM_CPU_ALL || entry->pub.cpu == cpu;
+}
+
+static bp_entry *bp_planted_space(IN const dbg_ctx *dbg, IN uint64_t addr, IN uint8_t space)
+{
+    bp_entry *entry;
+
+    entry = bp_find_space(dbg, addr, EM_BP_EXEC, space);
+    return entry && entry->pub.planted ? entry : NULL;
+}
+
+static bp_entry *temp_planted_space(IN dbg_ctx *dbg, IN uint64_t addr, IN uint8_t space)
+{
+    bp_entry *temp;
+
+    temp = &dbg->temp_bp;
+    return temp->pub.planted && temp->pub.addr == addr && temp->pub.space == space ? temp : NULL;
+}
+
+/* Breakpoints of the space the cpu executes in: the guest's in non-root. */
+static bp_entry *bp_planted_at(IN OUT dbg_ctx *dbg, IN uint64_t addr)
+{
+    return bp_planted_space(dbg, addr, dbg_exec_space(dbg));
+}
+
+static bp_entry *temp_planted_at(IN OUT dbg_ctx *dbg, IN uint64_t addr)
+{
+    return temp_planted_space(dbg, addr, dbg_exec_space(dbg));
+}
+
+/* The breakpoint belongs to where the cpu executes: host breakpoints stop in root (or
+ * without VMX), guest ones in non-root, in their VM when they were set with an EPTP. */
+static bool space_matches(IN OUT dbg_ctx *dbg, IN const bp_entry *entry)
+{
+    if (entry->pub.space != dbg_exec_space(dbg))
+        return false;
+    return entry->pub.space != DBG_SPACE_GUEST || !entry->pub.eptp ||
+           space_eptp(dbg) == entry->pub.eptp;
+}
+
+static bp_entry *exec_bp_at(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint16_t cpu)
+{
+    bp_entry *entry;
+    bp_entry *temp;
+
+    entry = bp_planted_at(dbg, addr);
+    temp = temp_planted_at(dbg, addr);
+    if (temp && cpu_self_or_all(temp, cpu))
+        return temp;
+    return entry ? entry : temp;
+}
+
+static bool emulator_bp_support(IN const dbg_ctx *dbg, IN uint8_t type)
+{
+    if (dbg->force_soft_bp || !dbg_target_supports(dbg, EM_CMD_BP_SET))
+        return false;
+    return type == EM_BP_EXEC || dbg_target_has_hw_watch(dbg);
+}
+
+/* Another planted stub breakpoint the stub cannot tell from this one (a host and a guest
+ * breakpoint at the same address): they share it. */
+static bool emulator_bp_exists(IN const dbg_ctx *dbg, IN const bp_entry *entry)
+{
+    const bp_entry *candidates[3];
+    const bp_entry *other;
+    int             index;
+
+    candidates[0] = &dbg->temp_bp;
+    candidates[1] = bp_find_space(dbg, entry->pub.addr, entry->pub.type, DBG_SPACE_HOST);
+    candidates[2] = bp_find_space(dbg, entry->pub.addr, entry->pub.type, DBG_SPACE_GUEST);
+    for (index = 0; index < 3; index++) {
+        other = candidates[index];
+        if (other && other != entry && other->pub.planted && other->impl == BP_IMPL_EMULATOR &&
+            other->pub.addr == entry->pub.addr && other->pub.type == entry->pub.type &&
+            other->pub.cpu == entry->pub.cpu)
+            return true;
+    }
+    return false;
+}
+
+static void emulator_req(IN const bp_entry *entry, OUT em_bp_req *bp_req)
+{
+    memset(bp_req, 0, sizeof *bp_req);
+    bp_req->addr  = entry->pub.addr;
+    bp_req->len   = entry->pub.len;
+    bp_req->type  = entry->pub.type;
+    bp_req->space = EM_SPACE_VIRT;
+    bp_req->cpu   = entry->pub.cpu;
+}
+
+static dbg_status emulator_plant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
+{
+    em_bp_req  bp_req;
+    dbg_status status;
+
+    if (!emulator_bp_exists(dbg, entry)) {
+        emulator_req(entry, &bp_req);
+        status = link_call(&dbg->link, EM_CMD_BP_SET, &bp_req, sizeof bp_req, NULL, 0, NULL, 0,
+                           NULL, DBG_CALL_TIMEOUT_MS);
+        if (status != DBG_OK)
+            return status;
+    }
+    entry->impl = BP_IMPL_EMULATOR;
+    return DBG_OK;
+}
+
+static dbg_status emulator_unplant(IN OUT dbg_ctx *dbg, IN const bp_entry *entry)
+{
+    em_bp_req bp_req;
+
+    if (emulator_bp_exists(dbg, entry))
+        return DBG_OK;
+    emulator_req(entry, &bp_req);
+    return link_call(&dbg->link, EM_CMD_BP_CLEAR, &bp_req, sizeof bp_req, NULL, 0, NULL, 0, NULL,
+                     DBG_CALL_TIMEOUT_MS);
+}
+
+/* BP_IMPL_EMULATOR bp types are stored in the emulator, aren't real 0xcc memory writes.
+ * There is no need for us to replace the original opcode to continue/step.
+*/
+static bool emulator_covers(IN const bp_entry *entry, IN uint8_t reason, IN uint64_t addr)
+{
+    if (!entry->pub.planted || entry->impl != BP_IMPL_EMULATOR)
         return false;
     if (reason == EM_STOP_BREAKPOINT)
         return entry->pub.type == EM_BP_EXEC && entry->pub.addr == addr;
@@ -68,16 +193,105 @@ static bool stub_hit(IN const bp_entry *entry, IN uint8_t reason, IN uint64_t ad
            addr - entry->pub.addr < entry->pub.len;
 }
 
-static bp_entry *stub_hit_at(IN dbg_ctx *dbg, IN uint8_t reason, IN uint64_t addr)
+static bp_entry *emulator_hit(IN OUT dbg_ctx *dbg, IN const em_stopped *stop)
 {
-    int index;
+    bp_entry *foreign;
+    uint64_t  addr;
+    int       index;
 
-    for (index = 0; index < dbg->bp_count; index++)
-        if (stub_hit(&dbg->bps[index], reason, addr))
+    foreign = NULL;
+    addr = stop->reason == EM_STOP_BREAKPOINT ? dbg_pc(dbg) : stop->addr;
+    if (emulator_covers(&dbg->temp_bp, stop->reason, addr)) {
+        if (cpu_self_or_all(&dbg->temp_bp, stop->cpu) && space_matches(dbg, &dbg->temp_bp))
+            return &dbg->temp_bp;
+        foreign = &dbg->temp_bp;
+    }
+    for (index = 0; index < dbg->bp_count; index++) {
+        if (!emulator_covers(&dbg->bps[index], stop->reason, addr))
+            continue;
+        if (cpu_self_or_all(&dbg->bps[index], stop->cpu) && space_matches(dbg, &dbg->bps[index]))
             return &dbg->bps[index];
-    if (stub_hit(&dbg->temp_bp, reason, addr))
-        return &dbg->temp_bp;
+        if (!foreign)
+            foreign = &dbg->bps[index];
+    }
+    return foreign;
+}
+
+/* Soft breakpoints on a VMX target are written by host physical address: the virtual
+ * address may be translated by another cr3 (or the EPT) by the time they are removed. */
+static dbg_status soft_locate(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
+{
+    entry->soft_phys = false;
+    if (!(dbg->target.regblocks & EM_RB_BIT(EM_RB_X86_VMX)))
+        return DBG_OK;
+    entry->soft_phys = true;
+    return space_translate(dbg, entry->pub.space, entry->pub.addr, &entry->soft_hpa);
+}
+
+static bp_entry *soft_shared(IN dbg_ctx *dbg, IN const bp_entry *entry)
+{
+    bp_entry *user;
+    bp_entry *temp;
+
+    user = bp_planted_space(dbg, entry->pub.addr, entry->pub.space);
+    if (user && user != entry && user->impl == BP_IMPL_SOFT)
+        return user;
+    temp = temp_planted_space(dbg, entry->pub.addr, entry->pub.space);
+    if (temp && temp != entry && temp->impl == BP_IMPL_SOFT)
+        return temp;
     return NULL;
+}
+
+static dbg_status soft_plant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
+{
+    bp_entry  *shared;
+    uint8_t    int3;
+    dbg_status status;
+
+    int3 = INT3;
+    shared = soft_shared(dbg, entry);
+    if (shared) {
+        entry->orig = shared->orig;
+        entry->soft_phys = shared->soft_phys;
+        entry->soft_hpa = shared->soft_hpa;
+    } else {
+        status = soft_locate(dbg, entry);
+        if (status != DBG_OK)
+            return status;
+        if (entry->soft_phys)
+            status = mem_read_raw(dbg, EM_SPACE_PHYS, entry->soft_hpa, &entry->orig, 1, NULL);
+        else
+            status = mem_read_raw(dbg, EM_SPACE_VIRT, entry->pub.addr, &entry->orig, 1, NULL);
+        if (status == DBG_OK && entry->soft_phys)
+            status = mem_write_raw(dbg, EM_SPACE_PHYS, entry->soft_hpa, &int3, 1, NULL);
+        else if (status == DBG_OK)
+            status = mem_write_raw(dbg, EM_SPACE_VIRT, entry->pub.addr, &int3, 1, NULL);
+        if (status != DBG_OK)
+            return status;
+    }
+    entry->impl = BP_IMPL_SOFT;
+    return DBG_OK;
+}
+
+static dbg_status soft_unplant(IN OUT dbg_ctx *dbg, IN const bp_entry *entry)
+{
+    if (soft_shared(dbg, entry))
+        return DBG_OK;
+    if (entry->soft_phys)
+        return mem_write_raw(dbg, EM_SPACE_PHYS, entry->soft_hpa, &entry->orig, 1, NULL);
+    return mem_write_raw(dbg, EM_SPACE_VIRT, entry->pub.addr, &entry->orig, 1, NULL);
+}
+
+static bp_entry *soft_hit(IN OUT dbg_ctx *dbg, IN const em_stopped *stop)
+{
+    bp_entry *hit;
+
+    hit = exec_bp_at(dbg, dbg_pc(dbg) - 1, stop->cpu);
+    if (!hit || hit->impl != BP_IMPL_SOFT)
+        return NULL;
+    dbg->regs.core.rip--;
+    regs_put_raw(dbg, EM_RB_X86_CORE);
+    return hit;
 }
 
 static uint64_t *dr_addr(IN em_x86_regs *regs, IN int slot)
@@ -119,67 +333,77 @@ static int dr_free_slot(IN const dbg_ctx *dbg)
     return -1;
 }
 
-static bool stub_can(IN const dbg_ctx *dbg, IN uint8_t type)
+static dbg_status dr_plant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
 {
-    if (dbg->force_soft_bp || !dbg_target_supports(dbg, EM_CMD_BP_SET))
-        return false;
-    return type == EM_BP_EXEC || (dbg->target.features & EM_FEAT_HW_WATCH);
-}
-
-dbg_status bp_plant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
-{
-    em_bp_req  bp_req;
-    bp_entry  *other;
-    uint8_t    int3;
-    uint32_t   read_len;
     int        slot;
     dbg_status status;
 
-    int3 = INT3;
+    if (!dbg_cpu_stopped(dbg, dbg->cpu) || !(dbg->regs.valid & EM_RB_BIT(EM_RB_X86_CTRL)))
+        return DBG_E_RUNNING;
+    slot = dr_free_slot(dbg);
+    if (slot < 0)
+        return DBG_E_UNSUPPORTED;
+    *dr_addr(&dbg->regs, slot) = entry->pub.addr;
+    dbg->regs.ctrl.dr7 = (dbg->regs.ctrl.dr7 & ~DR7_SLOT_MASK(slot)) |
+                         dr7_bits(slot, entry->pub.type, entry->pub.len);
+    status = regs_put_raw(dbg, EM_RB_X86_CTRL);
+    if (status != DBG_OK)
+        return status;
+    entry->impl = BP_IMPL_DR;
+    entry->dr = (uint8_t)slot;
+    if (dbg_cpu_count(dbg) > 1)
+        dbg_out(dbg, DBG_OUT_ERROR,
+                "breakpoint %u: hardware breakpoint set on CPU %x only (the target has no "
+                "watchpoint support)\n", entry->pub.id, dbg->cpu);
+    return DBG_OK;
+}
+
+static dbg_status dr_unplant(IN OUT dbg_ctx *dbg, IN const bp_entry *entry)
+{
+    *dr_addr(&dbg->regs, entry->dr) = 0;
+    dbg->regs.ctrl.dr7 &= ~DR7_SLOT_MASK(entry->dr);
+    return regs_put_raw(dbg, EM_RB_X86_CTRL);
+}
+
+static bp_entry *dr_hit(IN OUT dbg_ctx *dbg)
+{
+    bp_entry *hit;
+    uint64_t  slots;
+    int       index;
+
+    hit = NULL;
+    slots = dbg->regs.ctrl.dr6 & 0xF;
+    for (index = 0; index < dbg->bp_count && !hit; index++)
+        if (dbg->bps[index].pub.planted && dbg->bps[index].impl == BP_IMPL_DR &&
+            (slots & (1u << dbg->bps[index].dr)))
+            hit = &dbg->bps[index];
+    if (slots) {
+        dbg->regs.ctrl.dr6 &= ~0xFull;
+        regs_put_raw(dbg, EM_RB_X86_CTRL);
+    }
+    return hit;
+}
+
+static dbg_status bp_plant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
+{
+    dbg_status status;
+
     if (entry->pub.planted)
         return DBG_OK;
     if (!dbg->link.open)
         return DBG_E_DISCONNECTED;
 
-    if (stub_can(dbg, entry->pub.type)) {
-        memset(&bp_req, 0, sizeof bp_req);
-        bp_req.addr  = entry->pub.addr;
-        bp_req.len   = entry->pub.len;
-        bp_req.type  = entry->pub.type;
-        bp_req.space = EM_SPACE_VIRT;
-        bp_req.cpu   = EM_CPU_ALL;
-        status = link_call(&dbg->link, EM_CMD_BP_SET, &bp_req, sizeof bp_req, NULL, 0, NULL, 0,
-                           NULL, DBG_CALL_TIMEOUT_MS);
-        if (status != DBG_OK)
-            return status;
-        entry->impl = BP_IMPL_STUB;
-    } else if (entry->pub.type == EM_BP_EXEC) {
-        other = bp_exec_at(dbg, entry->pub.addr);
-        if (other && other->impl == BP_IMPL_SOFT)
-            return DBG_E_BADARG;
-        read_len = 0;
-        status = mem_read_raw(dbg, EM_SPACE_VIRT, entry->pub.addr, &entry->orig, 1, &read_len);
-        if (status == DBG_OK)
-            status = mem_write_raw(dbg, EM_SPACE_VIRT, entry->pub.addr, &int3, 1);
-        if (status != DBG_OK)
-            return status;
-        entry->impl = BP_IMPL_SOFT;
+    if (emulator_bp_support(dbg, entry->pub.type))
+        status = emulator_plant(dbg, entry);
+    else if (entry->pub.type == EM_BP_EXEC)
+        status = soft_plant(dbg, entry);
+    else
+        status = dr_plant(dbg, entry);
+    if (status != DBG_OK)
+        return status;
+
+    if (entry->impl == BP_IMPL_SOFT)
         dbg->soft_planted++;
-    } else {
-        if (dbg->state != DBG_STATE_STOPPED || !(dbg->regs.valid & EM_RB_BIT(EM_RB_X86_CTRL)))
-            return DBG_E_RUNNING;
-        slot = dr_free_slot(dbg);
-        if (slot < 0)
-            return DBG_E_UNSUPPORTED;
-        *dr_addr(&dbg->regs, slot) = entry->pub.addr;
-        dbg->regs.ctrl.dr7 = (dbg->regs.ctrl.dr7 & ~DR7_SLOT_MASK(slot)) |
-                             dr7_bits(slot, entry->pub.type, entry->pub.len);
-        status = regs_put_raw(dbg, EM_RB_X86_CTRL);
-        if (status != DBG_OK)
-            return status;
-        entry->impl = BP_IMPL_DR;
-        entry->dr = (uint8_t)slot;
-    }
     entry->pub.planted = true;
     entry->warned = false;
     return DBG_OK;
@@ -187,11 +411,9 @@ dbg_status bp_plant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
 
 dbg_status bp_unplant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
 {
-    em_bp_req  bp_req;
-
     if (!entry->pub.planted)
         return DBG_OK;
-    if (entry->impl == BP_IMPL_DR && dbg->link.open && dbg->state != DBG_STATE_STOPPED)
+    if (entry->impl == BP_IMPL_DR && dbg->link.open && !dbg_cpu_stopped(dbg, dbg->cpu))
         return DBG_E_RUNNING;
 
     entry->pub.planted = false;
@@ -201,25 +423,17 @@ dbg_status bp_unplant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
         return DBG_E_DISCONNECTED;
 
     switch (entry->impl) {
-        case BP_IMPL_STUB:
-            memset(&bp_req, 0, sizeof bp_req);
-            bp_req.addr  = entry->pub.addr;
-            bp_req.len   = entry->pub.len;
-            bp_req.type  = entry->pub.type;
-            bp_req.space = EM_SPACE_VIRT;
-            bp_req.cpu   = EM_CPU_ALL;
-            return link_call(&dbg->link, EM_CMD_BP_CLEAR, &bp_req, sizeof bp_req, NULL, 0, NULL,
-                             0, NULL, DBG_CALL_TIMEOUT_MS);
+        case BP_IMPL_EMULATOR:
+            return emulator_unplant(dbg, entry);
         case BP_IMPL_SOFT:
-            return mem_write_raw(dbg, EM_SPACE_VIRT, entry->pub.addr, &entry->orig, 1);
+            return soft_unplant(dbg, entry);
         case BP_IMPL_DR:
-            *dr_addr(&dbg->regs, entry->dr) = 0;
-            dbg->regs.ctrl.dr7 &= ~DR7_SLOT_MASK(entry->dr);
-            return regs_put_raw(dbg, EM_RB_X86_CTRL);
+            return dr_unplant(dbg, entry);
     }
     return DBG_OK;
 }
 
+/* re-plant all the enabled and not planted bps */
 void bp_plant_pending(IN OUT dbg_ctx *dbg)
 {
     bp_entry  *entry;
@@ -228,7 +442,7 @@ void bp_plant_pending(IN OUT dbg_ctx *dbg)
 
     for (index = 0; index < dbg->bp_count && dbg->link.open; index++) {
         entry = &dbg->bps[index];
-        if (!entry->pub.enabled || entry->pub.planted || entry->pub.id == dbg->lifted_id)
+        if (!entry->pub.enabled || entry->pub.planted)
             continue;
         status = bp_plant(dbg, entry);
         if (status != DBG_OK && status != DBG_E_RUNNING && !entry->warned) {
@@ -256,96 +470,115 @@ void bp_forget_planted(IN OUT dbg_ctx *dbg)
         dbg->bps[index].pub.planted = false;
     dbg->temp_bp.pub.planted = false;
     dbg->soft_planted = 0;
-    dbg->lifted_id = 0;
     dbg->stop_landed = false;
     dbg->step_out_sp = 0;
     dbg->plan.kind = PLAN_NONE;
+    dbg_cpu_set_none(&dbg->bps_reported);
 }
 
-void bp_hide(IN const dbg_ctx *dbg, IN uint64_t addr, IN OUT uint8_t *buf, IN uint32_t len)
+static bool soft_offset(IN const bp_entry *entry, IN const bp_site *site, IN uint32_t len,
+                        OUT uint32_t *offset)
 {
-    const bp_entry *entry;
-    int             index;
+    if (!entry->pub.planted || entry->impl != BP_IMPL_SOFT)
+        return false;
+    if (site->phys && entry->soft_phys) {
+        if (entry->soft_hpa < site->hpa || entry->soft_hpa - site->hpa >= len)
+            return false;
+        *offset = (uint32_t)(entry->soft_hpa - site->hpa);
+        return true;
+    }
+    if (!site->virt || entry->pub.space != site->space || entry->pub.addr < site->addr ||
+        entry->pub.addr - site->addr >= len)
+        return false;
+    *offset = (uint32_t)(entry->pub.addr - site->addr);
+    return true;
+}
+
+/* hide a real breakpoint by replacing it in buf */
+void bp_hide(IN const dbg_ctx *dbg, IN const bp_site *site, IN OUT uint8_t *buf, IN uint32_t len)
+{
+    uint32_t offset;
+    int      index;
 
     if (!dbg->soft_planted)
         return;
-    for (index = lower_bound(dbg, addr);
-         index < dbg->bp_count && dbg->bps[index].pub.addr < addr + len; index++) {
-        entry = &dbg->bps[index];
-        if (entry->pub.planted && entry->impl == BP_IMPL_SOFT)
-            buf[entry->pub.addr - addr] = entry->orig;
-    }
-    entry = &dbg->temp_bp;
-    if (entry->pub.planted && entry->impl == BP_IMPL_SOFT && entry->pub.addr >= addr &&
-        entry->pub.addr < addr + len)
-        buf[entry->pub.addr - addr] = entry->orig;
+    if (soft_offset(&dbg->temp_bp, site, len, &offset))
+        buf[offset] = dbg->temp_bp.orig;
+    for (index = 0; index < dbg->bp_count; index++)
+        if (soft_offset(&dbg->bps[index], site, len, &offset))
+            buf[offset] = dbg->bps[index].orig;
 }
 
-void bp_mask_write(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN OUT uint8_t *buf, IN uint32_t len)
+void bp_mask_write(IN const dbg_ctx *dbg, IN const bp_site *site, IN OUT uint8_t *buf,
+                   IN uint32_t len)
 {
-    bp_entry *entry;
-    int       index;
+    uint32_t offset;
+    int      index;
 
-    if (!dbg->soft_planted)
-        return;
-    for (index = lower_bound(dbg, addr);
-         index < dbg->bp_count && dbg->bps[index].pub.addr < addr + len; index++) {
-        entry = &dbg->bps[index];
-        if (entry->pub.planted && entry->impl == BP_IMPL_SOFT) {
-            entry->orig = buf[entry->pub.addr - addr];
-            buf[entry->pub.addr - addr] = INT3;
-        }
-    }
-    entry = &dbg->temp_bp;
-    if (entry->pub.planted && entry->impl == BP_IMPL_SOFT && entry->pub.addr >= addr &&
-        entry->pub.addr < addr + len) {
-        entry->orig = buf[entry->pub.addr - addr];
-        buf[entry->pub.addr - addr] = INT3;
-    }
+    if (soft_offset(&dbg->temp_bp, site, len, &offset))
+        buf[offset] = INT3;
+    for (index = 0; index < dbg->bp_count; index++)
+        if (soft_offset(&dbg->bps[index], site, len, &offset))
+            buf[offset] = INT3;
 }
 
+void bp_commit_write(IN OUT dbg_ctx *dbg, IN const bp_site *site, IN const uint8_t *data,
+                     IN uint32_t len)
+{
+    uint32_t offset;
+    int      index;
+
+    if (soft_offset(&dbg->temp_bp, site, len, &offset))
+        dbg->temp_bp.orig = data[offset];
+    for (index = 0; index < dbg->bp_count; index++)
+        if (soft_offset(&dbg->bps[index], site, len, &offset))
+            dbg->bps[index].orig = data[offset];
+}
+
+/* plant the temporary bp, unless there is already one */
 dbg_status bp_temp_plant(IN OUT dbg_ctx *dbg, IN uint64_t addr)
 {
-    if (bp_exec_at(dbg, addr))
+    uint8_t space;
+
+    space = (uint8_t)dbg_exec_space(dbg);
+    return bp_temp_plant_space(dbg, addr, space,
+                               space == DBG_SPACE_GUEST ? space_eptp(dbg) : 0);
+}
+
+dbg_status bp_temp_plant_space(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint8_t space,
+                               IN uint64_t eptp)
+{
+    bp_entry *existing;
+    bp_entry *temp;
+    bool     temp_at_addr;
+    bool     existing_at_addr;
+
+    existing = bp_planted_space(dbg, addr, space);
+    existing_at_addr = existing && cpu_self_or_all(existing, dbg->cpu);
+    temp = temp_planted_space(dbg, addr, space);
+    temp_at_addr = temp && cpu_self_or_all(temp, dbg->cpu);
+    if (existing_at_addr || temp_at_addr)
         return DBG_OK;
+
+    bp_unplant(dbg, &dbg->temp_bp);
     memset(&dbg->temp_bp, 0, sizeof dbg->temp_bp);
     dbg->temp_bp.pub.addr = addr;
     dbg->temp_bp.pub.type = EM_BP_EXEC;
     dbg->temp_bp.pub.len = 1;
     dbg->temp_bp.pub.enabled = true;
+    dbg->temp_bp.pub.cpu = dbg->cpu;
+    dbg->temp_bp.pub.space = space;
+    dbg->temp_bp.pub.eptp = eptp;
     return bp_plant(dbg, &dbg->temp_bp);
 }
 
-static bool liftable(IN const dbg_ctx *dbg, OPT_IN const bp_entry *entry)
-{
-    return entry && entry != &dbg->temp_bp &&
-           (entry->impl == BP_IMPL_SOFT || entry->impl == BP_IMPL_STUB);
-}
-
-dbg_status bp_lift_at(IN OUT dbg_ctx *dbg, IN uint64_t pc)
-{
-    bp_entry  *entry;
-    dbg_status status;
-
-    entry = bp_exec_at(dbg, pc);
-    if (!liftable(dbg, entry))
-        return DBG_OK;
-    status = bp_unplant(dbg, entry);
-    if (status == DBG_OK)
-        dbg->lifted_id = entry->pub.id;
-    return status;
-}
-
-bool bp_on_stop(IN OUT dbg_ctx *dbg)
+bp_stop bp_hit(IN OUT dbg_ctx *dbg)
 {
     em_stopped *stop;
     bp_entry   *hit;
-    bp_entry   *entry;
     uint8_t     vector;
-    uint64_t    slots;
     bool        landed;
     bool        temp_hit;
-    int         index;
 
     stop = &dbg->last_stop;
     hit = NULL;
@@ -353,46 +586,29 @@ bool bp_on_stop(IN OUT dbg_ctx *dbg)
     landed = dbg->stop_landed;
     dbg->stop_landed = false;
 
-    if (stop->reason == EM_STOP_BREAKPOINT) {
-        hit = stub_hit_at(dbg, stop->reason, dbg_pc(dbg));
-    } else if (stop->reason == EM_STOP_WATCH) {
-        hit = stub_hit_at(dbg, stop->reason, stop->addr);
-    } else if (stop->reason == EM_STOP_EXCEPTION && vector == 3 && dbg->soft_planted) {
-        hit = bp_exec_at(dbg, dbg_pc(dbg) - 1);
-        if (hit && hit->impl == BP_IMPL_SOFT) {
-            dbg->regs.core.rip--;
-            regs_put_raw(dbg, EM_RB_X86_CORE);
-        } else {
-            hit = NULL;
-        }
-    } else if (stop->reason == EM_STOP_EXCEPTION && vector == 1 &&
-               (dbg->regs.valid & EM_RB_BIT(EM_RB_X86_CTRL))) {
-        slots = dbg->regs.ctrl.dr6 & 0xF;
-        for (index = 0; index < dbg->bp_count && !hit; index++) {
-            entry = &dbg->bps[index];
-            if (entry->pub.planted && entry->impl == BP_IMPL_DR && (slots & (1u << entry->dr)))
-                hit = entry;
-        }
-        if (slots) {
-            dbg->regs.ctrl.dr6 &= ~0xFull;
-            regs_put_raw(dbg, EM_RB_X86_CTRL);
-        }
-    } else if (landed && stop->reason == EM_STOP_STEP) {
-        hit = bp_exec_at(dbg, dbg_pc(dbg));
+    if (stop->reason == EM_STOP_BREAKPOINT || stop->reason == EM_STOP_WATCH)
+        hit = emulator_hit(dbg, stop);
+    else if (stop->reason == EM_STOP_EXCEPTION && vector == 3 && dbg->soft_planted)
+        hit = soft_hit(dbg, stop);
+    else if (stop->reason == EM_STOP_EXCEPTION && vector == 1 &&
+             (dbg->regs.valid & EM_RB_BIT(EM_RB_X86_CTRL)))
+        hit = dr_hit(dbg);
+    else if (landed && stop->reason == EM_STOP_STEP)
+        hit = exec_bp_at(dbg, dbg_pc(dbg), stop->cpu);
+
+    if (hit && hit->impl != BP_IMPL_DR &&
+        (!cpu_self_or_all(hit, stop->cpu) || !space_matches(dbg, hit))) {
+        dbg->temp_hit = false;
+        return hit->pub.type == EM_BP_EXEC ? BP_STOP_FOREIGN_EXEC : BP_STOP_FOREIGN_DATA;
     }
 
     temp_hit = hit && hit == &dbg->temp_bp;
     dbg->temp_hit = temp_hit;
+    /* if saved stack pointer isn't the same, don't stop. We are in a recursion */
     if (temp_hit && dbg->step_out_sp && dbg_stack_pointer(dbg) < dbg->step_out_sp)
-        return true;
+        return BP_STOP_STEP_OUT;
     dbg->step_out_sp = 0;
     bp_unplant(dbg, &dbg->temp_bp);
-    if (dbg->lifted_id) {
-        entry = bp_by_id(dbg, dbg->lifted_id);
-        dbg->lifted_id = 0;
-        if (entry && entry->pub.enabled)
-            bp_plant(dbg, entry);
-    }
 
     if (temp_hit) {
         stop->reason = EM_STOP_STEP;
@@ -401,6 +617,7 @@ bool bp_on_stop(IN OUT dbg_ctx *dbg)
         hit->pub.hits++;
         stop->bp_id = hit->pub.id;
         if (hit->pub.type == EM_BP_EXEC) {
+            dbg_cpu_set_add(&dbg->bps_reported, stop->cpu);
             stop->reason = EM_STOP_BREAKPOINT;
             dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u hit\n", hit->pub.id);
         } else {
@@ -411,94 +628,258 @@ bool bp_on_stop(IN OUT dbg_ctx *dbg)
         }
     }
     bp_plant_pending(dbg);
-    return false;
+    return BP_STOP_REPORT;
+}
+
+bool bp_report_landed(IN OUT dbg_ctx *dbg)
+{
+    em_stopped *stop;
+    bp_entry   *entry;
+
+    stop = &dbg->last_stop;
+    entry = bp_planted_at(dbg, dbg_pc(dbg));
+    if (!entry || !cpu_self_or_all(entry, stop->cpu))
+        return false;
+    entry->pub.hits++;
+    stop->reason = EM_STOP_BREAKPOINT;
+    stop->bp_id = entry->pub.id;
+    dbg_cpu_set_add(&dbg->bps_reported, stop->cpu);
+    dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u hit\n", entry->pub.id);
+    return true;
 }
 
 dbg_status bp_step_out_resume(IN OUT dbg_ctx *dbg)
 {
+    bp_entry  *entry;
+    bp_entry  *temp;
+    bool       stepped;
     dbg_status status;
 
-    if (dbg->temp_bp.pub.planted && dbg->temp_bp.pub.addr == dbg_pc(dbg) &&
-        (dbg->temp_bp.impl == BP_IMPL_SOFT || dbg->temp_bp.impl == BP_IMPL_STUB)) {
-        status = bp_unplant(dbg, &dbg->temp_bp);
-        if (status == DBG_OK)
-            status = step_raw(dbg);
-        dbg->stop_raw = false;
-        if (status == DBG_OK && dbg->last_stop.reason != EM_STOP_STEP)
-            status = DBG_E_BADARG;
-        if (status == DBG_OK)
-            status = bp_plant(dbg, &dbg->temp_bp);
-        if (status != DBG_OK)
-            return status;
+    status = bp_step_past(dbg, &stepped);
+    if (stepped && dbg->last_stop.reason == EM_STOP_STEP) {
+        entry = bp_planted_at(dbg, dbg_pc(dbg));
+        temp = temp_planted_at(dbg, dbg_pc(dbg));
+        if ((entry && cpu_self_or_all(entry, dbg->cpu)) ||
+            (temp && cpu_self_or_all(temp, dbg->cpu)))
+            dbg->stop_landed = true; 
+        else
+            dbg->stop_raw = false;
     }
+    if (status != DBG_OK || dbg->stop_raw)
+        return status;
     return resume_raw(dbg);
 }
 
 void bp_step_out_abort(IN OUT dbg_ctx *dbg)
 {
-    bp_entry *entry;
-
     dbg->step_out_sp = 0;
     bp_unplant(dbg, &dbg->temp_bp);
-    if (dbg->lifted_id) {
-        entry = bp_by_id(dbg, dbg->lifted_id);
-        dbg->lifted_id = 0;
-        if (entry && entry->pub.enabled)
-            bp_plant(dbg, entry);
-    }
 }
 
-dbg_status bp_step_off(IN OUT dbg_ctx *dbg, OUT bool *stepped)
+/* unplants breakpoints at current pc, does a step and replants them afterwards.
+* If there are no breakpoints, it does nothing 
+*/
+dbg_status bp_step_past(IN OUT dbg_ctx *dbg, OUT bool *stepped)
 {
     bp_entry  *entry;
-    uint32_t   id;
+    bp_entry  *temp;
+    uint64_t   pc;
     dbg_status status;
     dbg_status plant_status;
 
     *stepped = false;
-    entry = bp_exec_at(dbg, dbg_pc(dbg));
-    if (!liftable(dbg, entry))
+    /* checks if bps exist at pc */
+    pc = dbg_pc(dbg);
+    entry = bp_planted_at(dbg, pc);
+    temp = temp_planted_at(dbg, pc);
+    if (!entry && !temp)
         return DBG_OK;
 
-    id = entry->pub.id;
-    status = bp_unplant(dbg, entry);
-    if (status != DBG_OK)
-        return status;
-    status = step_raw(dbg);
+    /* unplants existing bps and steps */
+    status = DBG_OK;
+    if (entry)
+        status = bp_unplant(dbg, entry);
+    if (status == DBG_OK && temp)
+        status = bp_unplant(dbg, temp);
+    if (status == DBG_OK)
+        status = step_raw(dbg);
     *stepped = true;
-    entry = bp_by_id(dbg, id);
-    if (entry && entry->pub.enabled) {
+
+    /* plants bps */
+    if (entry) {
         plant_status = bp_plant(dbg, entry);
+        if (status == DBG_OK)
+            status = plant_status;
+    }
+    if (temp) {
+        plant_status = bp_plant(dbg, temp);
         if (status == DBG_OK)
             status = plant_status;
     }
     return status;
 }
 
-dbg_status dbg_bp_add(IN OUT dbg_ctx *dbg, IN uint8_t type, IN uint64_t addr, IN uint8_t len,
-                      OPT_OUT uint32_t *id)
+/*
+* CPU still sitting on a breakpoint we've already seen would hit it again as soon as everything resumes.
+* So before dbg_continue, run_to or a plan resumes, each of those CPUs is stepped past its breakpoint.
+*/
+/* Loop through every bps_reported cpu, stepping if breakpoint is set at its current pc
+* if the instruction AFTER the step has a breakpoint too, or the stop reason wasn't the break
+* THEN stop_here = true
+*/
+static dbg_status bp_step_past_reported(IN OUT dbg_ctx *dbg, OUT bool *stop_here)
 {
+    bp_entry  *entry;
+    uint16_t   original;
+    uint16_t   cpu;
+    bool       stepped;
+    dbg_status status;
+
+    *stop_here = false;
+    original = dbg->cpu;
+    for (cpu = 0; cpu < dbg_cpu_count(dbg); cpu++) {
+        if (cpu == original || dbg_cpu_held(dbg, cpu) ||
+            !dbg_cpu_set_has(&dbg->bps_reported, cpu))
+            continue;
+        status = dbg_set_cpu(dbg, cpu);
+        if (status == DBG_OK)
+            status = bp_step_past(dbg, &stepped);
+        if (status != DBG_OK)
+            return status;
+        if (!stepped)
+            continue;
+        entry = bp_planted_at(dbg, dbg_pc(dbg));
+        if (dbg->last_stop.reason != EM_STOP_STEP ||
+            (entry && cpu_self_or_all(entry, dbg->cpu))) {
+            dbg->stop_landed = true;
+            *stop_here = true;
+            return DBG_OK;
+        }
+        dbg->stop_raw = false;
+    }
+    if (dbg->cpu == original)
+        return DBG_OK;
+    return dbg_set_cpu(dbg, original);
+}
+
+dbg_status bp_step_past_all(IN OUT dbg_ctx *dbg, OUT bool *moved, OUT bool *stop_here)
+{
+    dbg_status status;
+
+    *moved = false;
+    status = bp_step_past_reported(dbg, stop_here);
+    if (status != DBG_OK || *stop_here || dbg_cpu_held(dbg, dbg->cpu))
+        return status;
+    return bp_step_past_current(dbg, moved, stop_here);
+}
+
+dbg_status bp_step_past_current(IN OUT dbg_ctx *dbg, OUT bool *moved, OUT bool *stop_here)
+{
+    bp_entry  *entry;
+    dbg_status status;
+
+    *moved = false;
+    *stop_here = false;
+    status = bp_step_past(dbg, moved);
+    if (status != DBG_OK || !*moved)
+        return status;
+    entry = bp_planted_at(dbg, dbg_pc(dbg));
+    if (dbg->last_stop.reason != EM_STOP_STEP || (entry && cpu_self_or_all(entry, dbg->cpu))) {
+        dbg->stop_landed = true;
+        *stop_here = true;
+    }
+    return DBG_OK;
+}
+
+dbg_status bp_skip_foreign(IN OUT dbg_ctx *dbg, IN bool exec, OUT bool *resumed)
+{
+    bp_entry  *entry;
+    bp_entry  *temp;
+    bool       stepped;
+    dbg_status status;
+
+    *resumed = false;
+    if (exec) {
+        status = bp_step_past(dbg, &stepped);
+        if (status != DBG_OK)
+            return status;
+        if (stepped && dbg->last_stop.reason != EM_STOP_STEP)
+            return DBG_OK;
+        if (stepped) {
+            entry = bp_planted_at(dbg, dbg_pc(dbg));
+            temp = temp_planted_at(dbg, dbg_pc(dbg));
+            if ((entry && cpu_self_or_all(entry, dbg->cpu)) ||
+                (temp && cpu_self_or_all(temp, dbg->cpu))) {
+                dbg->stop_landed = true;
+                return DBG_OK;
+            }
+            dbg->stop_raw = false;
+        }
+    }
+    status = resume_raw(dbg);
+    *resumed = status == DBG_OK;
+    return status;
+}
+
+dbg_status dbg_bp_set_cpu(IN OUT dbg_ctx *dbg, IN uint32_t id, IN uint16_t cpu)
+{
+    bp_entry  *entry;
+    bool       planted;
+    dbg_status status;
+
+    entry = bp_by_id(dbg, id);
+    if (!entry)
+        return DBG_E_BADARG;
+    if (cpu != EM_CPU_ALL && cpu >= dbg_cpu_count(dbg))
+        return DBG_E_BADARG;
+    if (entry->pub.cpu == cpu)
+        return DBG_OK;
+    planted = entry->pub.planted;
+    status = bp_unplant(dbg, entry);
+    if (status == DBG_E_DISCONNECTED)
+        status = DBG_OK;
+    if (status != DBG_OK)
+        return dbg_finish(dbg, status);
+    entry->pub.cpu = cpu;
+    if (planted && entry->pub.enabled && dbg->link.open)
+        status = bp_plant(dbg, entry);
+    return dbg_finish(dbg, status);
+}
+
+/* Internal house keeping of the new bp, if we are connected send it to the stub with bp_plant */
+dbg_status dbg_bp_add_cpu(IN OUT dbg_ctx *dbg, IN uint8_t type, IN uint64_t addr,
+                          IN uint8_t len, IN uint16_t cpu, OPT_OUT uint32_t *id)
+{
+    bp_entry  *existing;
     bp_entry  *grown;
     bp_entry  *entry;
+    uint64_t   eptp;
     int        index;
     int        capacity;
     dbg_status status;
 
     status = DBG_OK;
-    if (type > EM_BP_ACCESS)
+    eptp = 0;
+    if (type > EM_BP_ACCESS || (cpu != EM_CPU_ALL && cpu >= dbg_cpu_count(dbg)))
         return DBG_E_BADARG;
+    if (dbg->space == DBG_SPACE_GUEST) {
+        if (type != EM_BP_EXEC)
+            return DBG_E_UNSUPPORTED;
+        status = guest_prepare(dbg);
+        if (status != DBG_OK)
+            return status;
+        eptp = space_eptp(dbg);
+    }
     if (type == EM_BP_EXEC)
         len = 1;
     else if ((len != 1 && len != 2 && len != 4 && len != 8) || (addr & (uint64_t)(len - 1)))
         return DBG_E_BADARG;
-
-    for (index = lower_bound(dbg, addr);
-         index < dbg->bp_count && dbg->bps[index].pub.addr == addr; index++) {
-        if (dbg->bps[index].pub.type == type) {
-            if (id)
-                *id = dbg->bps[index].pub.id;
-            return DBG_OK;
-        }
+    
+    existing = bp_find(dbg, addr, type);
+    if (existing) {
+        if (id)
+            *id = existing->pub.id;
+        return DBG_OK;
     }
 
     if (dbg->bp_count == dbg->bp_cap) {
@@ -519,6 +900,9 @@ dbg_status dbg_bp_add(IN OUT dbg_ctx *dbg, IN uint8_t type, IN uint64_t addr, IN
     entry->pub.type = type;
     entry->pub.len = len;
     entry->pub.enabled = true;
+    entry->pub.cpu = cpu;
+    entry->pub.space = dbg->space;
+    entry->pub.eptp = eptp;
     dbg->bp_count++;
     if (id)
         *id = entry->pub.id;
@@ -547,8 +931,6 @@ dbg_status dbg_bp_remove(IN OUT dbg_ctx *dbg, IN uint32_t id)
     status = bp_unplant(dbg, &dbg->bps[index]);
     if (status == DBG_E_RUNNING)
         return DBG_E_RUNNING;
-    if (dbg->lifted_id == id)
-        dbg->lifted_id = 0;
     memmove(&dbg->bps[index], &dbg->bps[index + 1],
             (size_t)(dbg->bp_count - index - 1) * sizeof *dbg->bps);
     dbg->bp_count--;
@@ -584,15 +966,12 @@ const dbg_bp *dbg_bp_get(IN const dbg_ctx *dbg, IN int index)
     return index >= 0 && index < dbg->bp_count ? &dbg->bps[index].pub : NULL;
 }
 
-const dbg_bp *dbg_bp_find(IN const dbg_ctx *dbg, IN uint64_t addr)
+const dbg_bp *dbg_bp_find(IN const dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type)
 {
-    int index;
+    bp_entry *entry;
 
-    for (index = lower_bound(dbg, addr);
-         index < dbg->bp_count && dbg->bps[index].pub.addr == addr; index++)
-        if (dbg->bps[index].pub.type == EM_BP_EXEC)
-            return &dbg->bps[index].pub;
-    return NULL;
+    entry = bp_find(dbg, addr, type);
+    return entry ? &entry->pub : NULL;
 }
 
 const char *dbg_bp_where(IN const dbg_ctx *dbg, IN uint32_t id)
@@ -603,8 +982,8 @@ const char *dbg_bp_where(IN const dbg_ctx *dbg, IN uint32_t id)
     if (index < 0 || !dbg->bps[index].pub.planted)
         return "-";
     switch (dbg->bps[index].impl) {
-        case BP_IMPL_STUB:
-            return "stub";
+        case BP_IMPL_EMULATOR:
+            return "emulator";
         case BP_IMPL_SOFT:
             return "int3";
         case BP_IMPL_DR:
