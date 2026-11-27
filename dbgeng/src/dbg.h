@@ -117,9 +117,22 @@ enum {
     SYM_TYPE_VARARGS  = 1 << 4,
 };
 
+typedef enum sym_call_conv {
+    SYM_CC_UNKNOWN,
+    SYM_CC_CDECL,
+    SYM_CC_STDCALL,
+    SYM_CC_FASTCALL,
+    SYM_CC_THISCALL,
+    SYM_CC_MS_X64,
+    SYM_CC_SYSV_X64,
+    SYM_CC_CUSTOM,
+    SYM_CC_REGPARM3,
+} sym_call_conv;
+
 typedef struct sym_type {
     uint8_t     kind;
     uint8_t     flags;
+    uint8_t     call_conv;
     uint32_t    size;
     const char *name;
     uint32_t    target;
@@ -134,6 +147,8 @@ typedef struct sym_member {
     uint64_t    offset;
     uint16_t    bit_offset;
     uint16_t    bit_size;
+    bool        has_entry_loc;
+    uint32_t    entry_loc;
 } sym_member;
 
 typedef struct sym_enumerator {
@@ -285,6 +300,7 @@ typedef struct sym_module {
     bool             has_image_fingerprint;
     bool             is_elf;
     bool             sysv_abi;
+    uint8_t          call_conv_override;
     struct cfi_table *cfi;
     uint8_t         *expr_bytes;
     sym_expr        *exprs;
@@ -408,6 +424,20 @@ typedef struct sym_builder {
 #define UNWIND_GPR_SP         4
 #define UNWIND_MAX_SAVES      16
 
+#define BP_RET_SITES          16
+#define BP_RET_FRAMES         128
+#define BP_RET_POP_MAX        0x200u
+
+typedef struct bp_ret_frame {
+    uint32_t bp_id;
+    uint32_t call;
+    uint8_t  site;
+    uint16_t known;
+    uint64_t pc;
+    uint64_t caller_sp;
+    uint64_t regs[UNWIND_GPRS];
+} bp_ret_frame;
+
 typedef struct unwind_save {
     uint8_t reg;
     uint8_t base;
@@ -503,6 +533,10 @@ struct dbg_ctx {
     int           bp_cap;
     uint32_t      next_bp_id;
     bp_entry      temp_bp;
+    bp_entry      ret_sites[BP_RET_SITES];
+    bp_ret_frame  ret_frames[BP_RET_FRAMES];
+    uint32_t      ret_frame_count;
+    const bp_ret_frame *eval_return;
     int           soft_planted;
     bool          stop_landed;
     bool          force_soft_bp;
@@ -513,6 +547,8 @@ struct dbg_ctx {
     uint32_t      next_snap_id;
     uint64_t      step_out_sp;
     uint32_t      frame_index;
+    uint8_t       call_conv_default;
+    uint32_t      eval_bp_id;
     bool          temp_hit;
     bool          source_step;
     bool          vm_follow;
@@ -621,9 +657,16 @@ typedef enum bp_stop {
     BP_STOP_STEP_OUT,
     BP_STOP_FOREIGN_EXEC,
     BP_STOP_FOREIGN_DATA,
+    BP_STOP_FILTERED_EXEC,
+    BP_STOP_FILTERED_DATA,
 } bp_stop;
 
 bp_stop    bp_hit(IN OUT dbg_ctx *dbg);
+dbg_status value_condition(IN OUT dbg_ctx *dbg, IN const char *expr, OUT bool *truth,
+                           OUT char *error, IN size_t error_cap);
+bool       value_uses_ret(IN const char *expr);
+bool       value_return_frame(IN OUT dbg_ctx *dbg, OUT bp_ret_frame *saved,
+                              OUT uint64_t *return_addr, OUT char *error, IN size_t error_cap);
 dbg_status bp_step_out_resume(IN OUT dbg_ctx *dbg);
 void       bp_step_out_abort(IN OUT dbg_ctx *dbg);
 dbg_status bp_skip_foreign(IN OUT dbg_ctx *dbg, IN bool exec, OUT bool *resumed);

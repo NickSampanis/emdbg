@@ -8,6 +8,7 @@
 #endif
 
 #include "dbg.h"          /* private: force_soft_bp, temp_bp */
+#include "cmd.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -360,6 +361,623 @@ static int write_saver_ids(const char *path, uint64_t fingerprint)
     return 1;
 }
 
+static void put_section(uint8_t *out, size_t *dir_len, size_t *data_offset, const char *tag,
+                        uint32_t entry_size, uint32_t count)
+{
+    memcpy(out + *dir_len, tag, 4);
+    *dir_len += 4;
+    put_le(out, dir_len, entry_size, 4);
+    put_le(out, dir_len, *data_offset, 8);
+    put_le(out, dir_len, (uint64_t)entry_size * count, 8);
+    *data_offset += (size_t)entry_size * count;
+}
+
+static void ids_entry_loc_checks(dbg_ctx *dbg)
+{
+    static const char strs[] = "\0a1\0a2\0rdi";
+    sym_module module;
+    uint8_t    out[512];
+    size_t     len;
+    size_t     offset;
+    sym_member *params;
+
+    memset(out, 0, sizeof out);
+    memcpy(out, "EIDS", 4);
+    len = 4;
+    put_le(out, &len, 2, 4);
+    put_le(out, &len, 4, 4);
+    put_le(out, &len, 0, 4);
+    put_le(out, &len, 0x1000, 8);
+    offset = 24 + 4 * 24;
+    put_section(out, &len, &offset, "STRS", 1, sizeof strs);
+    put_section(out, &len, &offset, "TYPE", 28, 2);
+    put_section(out, &len, &offset, "MEMB", 24, 3);
+    put_section(out, &len, &offset, "LOC ", 32, 2);
+
+    memcpy(out + len, strs, sizeof strs);
+    len += sizeof strs;
+    len += 28;
+    put_le(out, &len, SYM_TYPE_FUNCTION, 1); put_le(out, &len, 0, 1);
+    put_le(out, &len, SYM_CC_SYSV_X64, 2); put_le(out, &len, 0, 4); put_le(out, &len, 0, 4);
+    put_le(out, &len, 0, 4); put_le(out, &len, 0, 4); put_le(out, &len, 0, 4);
+    put_le(out, &len, 3, 4);
+
+    put_le(out, &len, 1, 4); put_le(out, &len, 0, 4); put_le(out, &len, 0, 8);
+    put_le(out, &len, 0, 4); put_le(out, &len, 1, 4);
+    put_le(out, &len, 4, 4); put_le(out, &len, 0, 4); put_le(out, &len, 1, 8);
+    put_le(out, &len, 0, 4); put_le(out, &len, 2, 4);
+    put_le(out, &len, 0, 4); put_le(out, &len, 0, 4); put_le(out, &len, 2, 8);
+    put_le(out, &len, 0, 4); put_le(out, &len, 9, 4);
+
+    put_le(out, &len, SYM_LOC_REGISTER, 4); put_le(out, &len, 7, 4); put_le(out, &len, 0, 8);
+    put_le(out, &len, 0, 8); put_le(out, &len, 0, 8);
+    put_le(out, &len, SYM_LOC_CALLER_SP, 4); put_le(out, &len, 0, 4); put_le(out, &len, 8, 8);
+    put_le(out, &len, 0, 8); put_le(out, &len, 0, 8);
+    CHECK(len == offset);
+
+    memset(&module, 0, sizeof module);
+    module.symbol_file = (char *)"entry_loc.ids";
+    CHECK(ids_parse_v2(dbg, &module, out, len) == DBG_OK);
+    CHECK(module.pub.type_count == 2 && module.types[1].kind == SYM_TYPE_FUNCTION);
+    CHECK(module.types[1].call_conv == SYM_CC_SYSV_X64 && module.types[1].member_count == 3);
+    params = &module.members[module.types[1].first_member];
+    CHECK(params[0].has_entry_loc && params[0].entry_loc == 0);
+    CHECK(module.locations[0].kind == SYM_LOC_REGISTER && module.locations[0].reg &&
+          !strcmp(module.locations[0].reg->name, "rdi"));
+    CHECK(params[1].has_entry_loc && params[1].entry_loc == 1);
+    CHECK(module.locations[1].kind == SYM_LOC_CALLER_SP && module.locations[1].offset == 8);
+    CHECK(!params[2].has_entry_loc);
+
+    free(module.strings);
+    free(module.types);
+    free(module.members);
+    free(module.enumerators);
+    free(module.locations);
+    free(module.vars);
+    free(module.globals);
+    free(module.caller_sps);
+    free(module.funcs);
+    free(module.lines);
+    free(module.files);
+}
+
+static int write_args_ids(const char *path)
+{
+    static const char strs[] = "\0saver\0Count\0Ctx\0Extra\0rcx\0uint32_t";
+    uint8_t out[512];
+    size_t  len;
+    size_t  offset;
+    FILE   *file;
+
+    memset(out, 0, sizeof out);
+    memcpy(out, "EIDS", 4);
+    len = 4;
+    put_le(out, &len, 2, 4);
+    put_le(out, &len, 5, 4);
+    put_le(out, &len, 0, 4);
+    put_le(out, &len, 0x10000, 8);
+    offset = 24 + 5 * 24;
+    put_section(out, &len, &offset, "STRS", 1, sizeof strs);
+    put_section(out, &len, &offset, "FUNC", 40, 1);
+    put_section(out, &len, &offset, "TYPE", 28, 3);
+    put_section(out, &len, &offset, "MEMB", 24, 3);
+    put_section(out, &len, &offset, "LOC ", 32, 2);
+
+    memcpy(out + len, strs, sizeof strs);
+    len += sizeof strs;
+    put_le(out, &len, 0x1060, 8); put_le(out, &len, 0x1070, 8); put_le(out, &len, 1, 4);
+    put_le(out, &len, 2, 4); len += 16;
+
+    len += 28;
+    put_le(out, &len, SYM_TYPE_UINT, 1); put_le(out, &len, 0, 1); put_le(out, &len, 0, 2);
+    put_le(out, &len, 4, 4); put_le(out, &len, 27, 4); len += 16;
+    put_le(out, &len, SYM_TYPE_FUNCTION, 1); put_le(out, &len, 0, 1);
+    put_le(out, &len, SYM_CC_SYSV_X64, 2); len += 8; put_le(out, &len, 1, 4); len += 8;
+    put_le(out, &len, 3, 4);
+
+    put_le(out, &len, 7, 4); put_le(out, &len, 1, 4); put_le(out, &len, 0, 8);
+    put_le(out, &len, 0, 4); put_le(out, &len, 1, 4);
+    put_le(out, &len, 13, 4); put_le(out, &len, 0, 4); put_le(out, &len, 1, 8);
+    put_le(out, &len, 0, 4); put_le(out, &len, 0, 4);
+    put_le(out, &len, 17, 4); put_le(out, &len, 1, 4); put_le(out, &len, 2, 8);
+    put_le(out, &len, 0, 4); put_le(out, &len, 2, 4);
+
+    put_le(out, &len, SYM_LOC_REGISTER, 4); put_le(out, &len, 23, 4); len += 24;
+    put_le(out, &len, SYM_LOC_CALLER_SP, 4); put_le(out, &len, 0, 4);
+    put_le(out, &len, 0x20, 8); len += 16;
+    if (len != offset)
+        return 0;
+
+    file = fopen(path, "wb");
+    if (!file)
+        return 0;
+    fwrite(out, 1, len, file);
+    fclose(file);
+    return 1;
+}
+
+static uint64_t arg_of(dbg_ctx *dbg, const char *expr)
+{
+    char     error[160];
+    uint64_t value;
+
+    value = 0;
+    if (dbg_eval_addr(dbg, expr, &value, error, sizeof error) != DBG_OK)
+        return (uint64_t)-1;
+    return value;
+}
+
+static void arg_checks(dbg_ctx *dbg)
+{
+    dbg_eval_result result;
+    char            error[160];
+    uint64_t        value;
+    uint64_t        addr;
+    uint32_t        done;
+
+    value = 0x401035;
+    CHECK(dbg_write_mem(dbg, EM_SPACE_VIRT, 0x40FE00, &value, 8, &done) == DBG_OK);
+    value = 0x123455555ull;
+    CHECK(dbg_write_mem(dbg, EM_SPACE_VIRT, 0x40FE28, &value, 8, &done) == DBG_OK);
+    CHECK(dbg_exec(dbg, "r rip=401060; r rsp=40fe00; r rcx=aaaabbbbccccdddd; r rdx=22; "
+                        "r rsi=55; r rdi=33; r r9=44") == DBG_OK);
+
+    CHECK(arg_of(dbg, "$arg1") == 0xaaaabbbbccccddddull);
+    CHECK(arg_of(dbg, "$arg4") == 0x44);
+    CHECK(arg_of(dbg, "$arg5") == 0x123455555ull);
+    CHECK(arg_of(dbg, "$arg2 == 22") == 1);
+    CHECK(dbg_exec(dbg, ".cc sysv") == DBG_OK && arg_of(dbg, "$arg1") == 0x33);
+    CHECK(dbg_exec(dbg, ".cc auto") == DBG_OK);
+
+    CHECK(dbg_exec(dbg, "r rip=401066; r rsp=40fdf8") == DBG_OK);
+    CHECK(dbg_eval_addr(dbg, "$arg1", &addr, error, sizeof error) == DBG_E_BADARG &&
+          strstr(error, "first instruction") != NULL);
+    CHECK(arg_of(dbg, "$arg5") == 0x123455555ull);
+
+    CHECK(write_args_ids("smoke_args.ids"));
+    CHECK(dbg_exec(dbg, "load smoke_args.ids 400000") == DBG_OK);
+    CHECK(dbg_exec(dbg, "r rip=401060; r rsp=40fe00") == DBG_OK);
+    CHECK(arg_of(dbg, "$arg1") == 0xccccdddd);
+    CHECK(arg_of(dbg, "$arg2") == 0x55);
+    CHECK(arg_of(dbg, "$arg3") == 0x23455555);
+    CHECK(arg_of(dbg, "$arg4") == 0xaaaabbbbccccddddull);
+    CHECK(dbg_exec(dbg, ".cc smoke_args ms") == DBG_OK && arg_of(dbg, "$arg2") == 0x55);
+    CHECK(dbg_eval(dbg, "$arg1", &result) == DBG_OK && !strcmp(result.type, "uint32_t"));
+    CHECK(dbg_eval(dbg, "$arg3", &result) == DBG_OK && !strcmp(result.type, "uint32_t"));
+    CHECK(dbg_exec(dbg, "r rip=401066; r rsp=40fdf8") == DBG_OK);
+    CHECK(arg_of(dbg, "$arg3") == 0x23455555);
+    CHECK(dbg_exec(dbg, "unload smoke_args") == DBG_OK);
+    remove("smoke_args.ids");
+}
+
+typedef struct ids_part {
+    uint8_t data[1024];
+    size_t  len;
+} ids_part;
+
+static void part_put(ids_part *part, uint64_t value, uint32_t size)
+{
+    put_le(part->data, &part->len, value, size);
+}
+
+static uint32_t part_str(ids_part *strs, const char *text)
+{
+    uint32_t offset;
+
+    offset = (uint32_t)strs->len;
+    memcpy(strs->data + strs->len, text, strlen(text) + 1);
+    strs->len += strlen(text) + 1;
+    return offset;
+}
+
+static void part_type(ids_part *types, ids_part *strs, uint8_t kind, uint8_t flags, uint32_t size,
+                      const char *name, uint32_t target, uint32_t count, uint32_t first,
+                      uint32_t members)
+{
+    part_put(types, kind, 1);
+    part_put(types, flags, 1);
+    part_put(types, 0, 2);
+    part_put(types, size, 4);
+    part_put(types, name ? part_str(strs, name) : 0, 4);
+    part_put(types, target, 4);
+    part_put(types, count, 4);
+    part_put(types, first, 4);
+    part_put(types, members, 4);
+}
+
+static void part_member(ids_part *members, ids_part *strs, const char *name, uint32_t type,
+                        uint64_t offset)
+{
+    part_put(members, part_str(strs, name), 4);
+    part_put(members, type, 4);
+    part_put(members, offset, 8);
+    part_put(members, 0, 8);
+}
+
+static int write_types_ids(const char *path)
+{
+    static ids_part strs, types, members;
+    ids_part *parts[3];
+    static const char *tags[3] = { "STRS", "TYPE", "MEMB" };
+    static const uint32_t sizes[3] = { 1, 28, 24 };
+    uint8_t  out[4096];
+    size_t   len;
+    size_t   offset;
+    uint32_t i;
+    FILE    *file;
+
+    memset(&strs, 0, sizeof strs);
+    memset(&types, 0, sizeof types);
+    memset(&members, 0, sizeof members);
+    strs.len = 1;
+    parts[0] = &strs;
+    parts[1] = &types;
+    parts[2] = &members;
+
+    part_type(&types, &strs, SYM_TYPE_NONE, 0, 0, NULL, 0, 0, 0, 0);
+    part_type(&types, &strs, SYM_TYPE_UINT, 0, 2, "uint16_t", 0, 0, 0, 0);
+    part_type(&types, &strs, SYM_TYPE_UINT, 0, 4, "uint32_t", 0, 0, 0, 0);
+    part_type(&types, &strs, SYM_TYPE_UINT, SYM_TYPE_CHAR, 2, "wchar_t", 0, 0, 0, 0);
+    part_type(&types, &strs, SYM_TYPE_POINTER, 0, 8, NULL, 3, 0, 0, 0);
+    part_type(&types, &strs, SYM_TYPE_INT, SYM_TYPE_CHAR, 1, "char", 0, 0, 0, 0);
+    part_type(&types, &strs, SYM_TYPE_ARRAY, 0, 8, NULL, 5, 8, 0, 0);
+    part_type(&types, &strs, SYM_TYPE_POINTER, 0, 8, NULL, 5, 0, 0, 0);
+    part_type(&types, &strs, SYM_TYPE_STRUCT, 0, 16, "UNICODE_STRING", 0, 0, 0, 3);
+    part_type(&types, &strs, SYM_TYPE_STRUCT, 0, 0x28, "MODULE", 0, 0, 3, 5);
+    part_type(&types, &strs, SYM_TYPE_POINTER, 0, 8, NULL, 9, 0, 0, 0);
+    part_type(&types, &strs, SYM_TYPE_INT, 0, 4, "int32_t", 0, 0, 0, 0);
+
+    part_member(&members, &strs, "Length", 1, 0);
+    part_member(&members, &strs, "MaximumLength", 1, 2);
+    part_member(&members, &strs, "Buffer", 4, 8);
+    part_member(&members, &strs, "Name", 8, 0);
+    part_member(&members, &strs, "Tag", 6, 0x10);
+    part_member(&members, &strs, "Path", 7, 0x18);
+    part_member(&members, &strs, "Flags", 2, 0x20);
+    part_member(&members, &strs, "Count", 11, 0x24);
+
+    memcpy(out, "EIDS", 4);
+    len = 4;
+    put_le(out, &len, 2, 4);
+    put_le(out, &len, 3, 4);
+    put_le(out, &len, 0, 4);
+    put_le(out, &len, 0x10000, 8);
+    offset = 24 + 3 * 24;
+    for (i = 0; i < 3; i++) {
+        memcpy(out + len, tags[i], 4);
+        len += 4;
+        put_le(out, &len, sizes[i], 4);
+        put_le(out, &len, offset, 8);
+        put_le(out, &len, parts[i]->len, 8);
+        offset += parts[i]->len;
+    }
+    for (i = 0; i < 3; i++) {
+        memcpy(out + len, parts[i]->data, parts[i]->len);
+        len += parts[i]->len;
+    }
+    file = fopen(path, "wb");
+    if (!file)
+        return 0;
+    fwrite(out, 1, len, file);
+    fclose(file);
+    return 1;
+}
+
+static int eval_is(dbg_ctx *dbg, const char *expr, dbg_status want, const char *text)
+{
+    dbg_eval_result result;
+    dbg_status      status;
+
+    status = dbg_eval(dbg, expr, &result);
+    if (status == want && (!text || strstr(result.value, text)))
+        return 1;
+    printf("  dx %s -> %d '%s' (want %d '%s')\n", expr, (int)status, result.value, (int)want,
+           text ? text : "");
+    return 0;
+}
+
+static void write_bytes(dbg_ctx *dbg, uint64_t addr, const void *bytes, uint32_t len)
+{
+    uint32_t done;
+
+    CHECK(dbg_write_mem(dbg, EM_SPACE_VIRT, addr, bytes, len, &done) == DBG_OK && done == len);
+}
+
+static void dx_checks(dbg_ctx *dbg)
+{
+    static const uint8_t wide_name[] = { 't', 0, 'e', 0, 's', 0, 't', 0, '.', 0, 'e', 0, 'x', 0,
+                                         'e', 0, 'X', 0, 'X', 0, 0, 0 };
+    static const char path[] = "C:\\x\\test.exe";
+    char    long_text[300];
+    uint8_t module[0x28];
+    size_t  len;
+    uint32_t id;
+
+    memset(module, 0, sizeof module);
+    len = 0;
+    put_le(module, &len, 16, 2);
+    put_le(module, &len, 18, 2);
+    len = 8;
+    put_le(module, &len, 0x40F900, 8);
+    memcpy(module + 0x10, "TAG", 4);
+    len = 0x18;
+    put_le(module, &len, 0x40F980, 8);
+    put_le(module, &len, 0x80000001u, 4);
+    put_le(module, &len, 0xFFFFFFFEu, 4);
+    write_bytes(dbg, 0x40F800, module, sizeof module);
+    write_bytes(dbg, 0x40F900, wide_name, sizeof wide_name);
+    write_bytes(dbg, 0x40F980, path, sizeof path);
+
+    CHECK(write_types_ids("smoke_types.ids"));
+    CHECK(dbg_exec(dbg, "load smoke_types.ids 400000") == DBG_OK);
+    CHECK(dbg_exec(dbg, "r rip=401060; r rsp=40fe00; r rcx=40f800") == DBG_OK);
+
+    CHECK(eval_is(dbg, "1 + 2 * 3", DBG_OK, "7"));
+    CHECK(eval_is(dbg, "(1 + 2) * 3", DBG_OK, "9"));
+    CHECK(eval_is(dbg, "-1 < 0", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "0xffffffff == 4294967295", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "7 % 4 == 3 && 1 << 4 == 16", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "10 / 0", DBG_E_BADARG, "division by zero"));
+    CHECK(eval_is(dbg, "$arg1 == 0x40F800", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "((MODULE *)$arg1)->Flags", DBG_OK, "0x80000001"));
+    CHECK(eval_is(dbg, "((struct MODULE *)$arg1)->Name.Length", DBG_OK, "16 (0x10)"));
+    CHECK(eval_is(dbg, "((MODULE *)$arg1)->Count < 0", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "((MODULE *)$arg1)->Count == -2", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "((MODULE *)$arg1)->Flags & 1 && $arg1 != 0", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "((MODULE *)$arg1)->Tag[1 + 1]", DBG_OK, "'G'"));
+    CHECK(eval_is(dbg, "*((uint32_t *)$arg1 + 8)", DBG_OK, "0x80000001"));
+    CHECK(eval_is(dbg, "(uint16_t)0x12345", DBG_OK, "0x2345"));
+    CHECK(eval_is(dbg, "(unsigned char)-1", DBG_OK, "255"));
+    CHECK(eval_is(dbg, "(MODULE **)$arg1", DBG_OK, NULL));
+    CHECK(eval_is(dbg, "(struct NoSuch *)$arg1", DBG_E_BADARG, "unknown type 'NoSuch'"));
+    CHECK(eval_is(dbg, "0 && ((MODULE *)0)->Flags", DBG_OK, "false"));
+    CHECK(eval_is(dbg, "1 || *(int *)0", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "0 || ((MODULE *)$arg1)->Flags", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "!$arg1", DBG_OK, "false"));
+
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Name, L\"test.exe\")", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(&((MODULE *)$arg1)->Name, L\"test.exe\")", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Name, L'test.exe')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Tag, 'TAG')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "0 && streq($arg1, 'a)') || 1", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Path, '*test.exe')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Path, '*\\\\test*')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Path, 'C:?x*')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Path, '*')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Path, '*.dll')", DBG_OK, "false"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Path, '*TEST*')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Path, 'c:\\\\X\\\\Test.EXE')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Name, L'TEST.EXE')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Tag, 'tag')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Tag, 'tab')", DBG_OK, "false"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Path, 'C:\\*')", DBG_OK, "false"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Path, '*exe?')", DBG_OK, "false"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Name, L'*.exe')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Name, L'test*')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Name, L'*XX')", DBG_OK, "false"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Tag, 'T*')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Tag, '*A?')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(0x40F900, L'*XX')", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Name, L\"test.ex\")", DBG_OK, "false"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Name, \"test.exe\")", DBG_E_BADARG,
+                  "wide string"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Tag, \"TAG\")", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Tag, \"TA\")", DBG_OK, "false"));
+    CHECK(eval_is(dbg, "streq(((MODULE *)$arg1)->Path, \"C:\\\\x\\\\test.exe\")", DBG_OK,
+                  "true"));
+    CHECK(eval_is(dbg, "streq((char *)0x40F980, \"C:\\\\x\\\\test.exe\")", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(0x40F900, L\"test.exe\")", DBG_OK, "false"));
+    CHECK(eval_is(dbg, "streq(0x40F900, L\"test.exeXX\")", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(0x40F900, L\"t\\x65st.exeXX\")", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "streq(0, \"x\")", DBG_OK, "false"));
+    CHECK(eval_is(dbg, "streq($arg1)", DBG_E_BADARG, "expected ','"));
+    CHECK(eval_is(dbg, "streq($arg1, $arg2)", DBG_E_BADARG, "expected a string literal"));
+    CHECK(eval_is(dbg, "streq($arg1, \"abc)", DBG_E_BADARG, "no closing"));
+    CHECK(eval_is(dbg, "foo(1)", DBG_E_BADARG, "unknown function 'foo'"));
+    CHECK(eval_is(dbg, "$arg1 +", DBG_E_BADARG, NULL));
+    CHECK(eval_is(dbg, "0x", DBG_E_BADARG, "bad number"));
+    CHECK(eval_is(dbg, "times()", DBG_E_BADARG, "only known while stopped at a breakpoint"));
+
+    memset(long_text, 'a', sizeof long_text);
+    memcpy(long_text + 96, "END", 4);
+    write_bytes(dbg, 0x40FA00, long_text, 100);
+    CHECK(eval_is(dbg, "(char *)0x40FA00", DBG_OK, "aaaEND\""));
+    memset(long_text, 'b', sizeof long_text);
+    long_text[sizeof long_text - 1] = '\0';
+    write_bytes(dbg, 0x40FA00, long_text, sizeof long_text);
+    CHECK(eval_is(dbg, "(char *)0x40FA00", DBG_OK, "bbb\"..."));
+    write_bytes(dbg, 0x40FFF0, "0123456789abcdef", 16);
+    CHECK(eval_is(dbg, "(char *)0x40FFF0", DBG_OK, "\"0123456789abcdef\"..."));
+
+    CHECK(dbg_exec(dbg, "bc *; bp 401008; r rip=401040; r rsp=40ff00") == DBG_OK);
+    CHECK(dbg_bp_count(dbg) == 1);
+    id = dbg_bp_get(dbg, 0)->id;
+    CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id);
+    CHECK(eval_is(dbg, "times() == 1", DBG_OK, "true"));
+    CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id);
+    CHECK(eval_is(dbg, "times()", DBG_OK, "2"));
+    CHECK(dbg_exec(dbg, "bc *") == DBG_OK);
+    CHECK(eval_is(dbg, "times()", DBG_E_BADARG, "only known"));
+
+    CHECK(dbg_exec(dbg, "unload smoke_types") == DBG_OK);
+    remove("smoke_types.ids");
+}
+
+static uint64_t reg_rcx(dbg_ctx *dbg)
+{
+    const em_x86_regs *regs;
+
+    regs = dbg_regs(dbg);
+    return regs ? regs->core.rcx : (uint64_t)-1;
+}
+
+static void bp_condition_checks(dbg_ctx *dbg)
+{
+    const dbg_bp *bp;
+    uint32_t      id;
+    int           soft;
+
+    for (soft = 0; soft < 2; soft++) {
+        dbg->force_soft_bp = soft == 1;
+        CHECK(exec_shows(dbg, "bc *; bp 401008 \"rcx == 2\"; r rip=401040; r rsp=40ff00", DBG_OK,
+                         "if rcx == 2"));
+        bp = dbg_bp_find(dbg, 0x401008, EM_BP_EXEC);
+        CHECK(bp && bp->condition && !strcmp(bp->condition, "rcx == 2"));
+        id = bp ? bp->id : 0;
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && dbg_pc(dbg) == 0x401008);
+        CHECK(last_bp == id && reg_rcx(dbg) == 2 && dbg_bp_find(dbg, 0x401008, 0)->hits == 3);
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && reg_rcx(dbg) == 2);
+        CHECK(dbg_bp_find(dbg, 0x401008, 0)->hits == 7);
+
+        CHECK(exec_shows(dbg, "bp 401008 \"times() == 10\"", DBG_OK, "if times() == 10"));
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id);
+        CHECK(dbg_bp_find(dbg, 0x401008, 0)->hits == 10 && reg_rcx(dbg) == 1);
+
+        CHECK(exec_shows(dbg, "bl", DBG_OK, "if times() == 10"));
+        CHECK(exec_shows(dbg, "bp 401008 \"\"", DBG_OK, NULL));
+        CHECK(!dbg_bp_find(dbg, 0x401008, 0)->condition);
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id);
+        CHECK(dbg_bp_find(dbg, 0x401008, 0)->hits == 11);
+
+        CHECK(exec_shows(dbg, "bp 401008 \"nosuch == 1\"", DBG_OK, NULL));
+        captured[0] = '\0';
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id);
+        CHECK(strstr(captured, "condition failed") && strstr(captured, "nosuch"));
+
+        CHECK(exec_shows(dbg, "bc *; bp 401008 \"0\"; r rip=401030; r rsp=40ff00; "
+                              "r rdi=402000; r rsi=4", DBG_OK, NULL));
+        CHECK(dbg_step_over(dbg) == DBG_OK && dbg_pc(dbg) == 0x401035 && dbg_regs(dbg) &&
+              dbg_regs(dbg)->core.rax == 2);
+        CHECK(dbg_bp_find(dbg, 0x401008, 0)->hits == 4);
+
+        CHECK(exec_shows(dbg, ".cc sysv; bc *; bp 401000 \"$arg2 == 4 && "
+                              "streq($arg1, '\\x01\\x02\\x03\\x04')\"; r rip=401040; r rsp=40ff00",
+                         DBG_OK, NULL));
+        id = dbg_bp_find(dbg, 0x401000, 0)->id;
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id &&
+              dbg_pc(dbg) == 0x401000);
+        CHECK(exec_shows(dbg, "bp 401000 \"$arg2 == 5 || streq($arg1, 'x;y')\"; bp 401017", DBG_OK,
+                         NULL));
+        id = dbg_bp_find(dbg, 0x401017, 0)->id;
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id &&
+              dbg_pc(dbg) == 0x401017);
+        CHECK(dbg_bp_find(dbg, 0x401000, 0)->hits == 1);
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id &&
+              dbg_pc(dbg) == 0x401017);
+        CHECK(dbg_bp_find(dbg, 0x401000, 0)->hits == 2);
+        CHECK(exec_shows(dbg, ".cc auto; bc *", DBG_OK, NULL));
+    }
+    dbg->force_soft_bp = false;
+
+    CHECK(exec_shows(dbg, "bp 401008 \"rcx == 2", DBG_E_BADARG, "no closing"));
+    CHECK(exec_shows(dbg, "bp 401008 \"rcx\" junk", DBG_E_BADARG, "unexpected"));
+    CHECK(dbg_bp_count(dbg) == 0);
+
+    CHECK(exec_shows(dbg, "r rip=401040; r rsp=40ff00; ba e 1 401008 \"rcx == 3\"", DBG_OK,
+                     "if rcx == 3"));
+    bp = dbg_bp_find(dbg, 0x401008, EM_BP_EXEC);
+    id = bp ? bp->id : 0;
+    CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id && reg_rcx(dbg) == 3);
+    CHECK(dbg_bp_find(dbg, 0x401008, EM_BP_EXEC)->hits == 4);
+    CHECK(exec_shows(dbg, "bc *", DBG_OK, NULL));
+}
+
+static int no_return_pending(dbg_ctx *dbg)
+{
+    int index;
+
+    for (index = 0; index < BP_RET_SITES; index++)
+        if (dbg->ret_sites[index].pub.enabled || dbg->ret_sites[index].pub.planted)
+            return 0;
+    return dbg->ret_frame_count == 0;
+}
+
+static void ret_checks(dbg_ctx *dbg)
+{
+    const em_x86_regs *regs;
+    const dbg_bp      *bp;
+    dbg_eval_result    result;
+    bp_ret_frame       saved;
+    char               error[160];
+    uint64_t           value;
+    uint32_t           done;
+    uint32_t           id;
+    int                soft;
+
+    for (soft = 0; soft < 2; soft++) {
+        dbg->force_soft_bp = soft == 1;
+        CHECK(exec_shows(dbg, "bc *; bp 401000 \"$ret == 2\"; r rip=401040; r rsp=40ff00", DBG_OK,
+                         "(on return)"));
+        bp = dbg_bp_find(dbg, 0x401000, EM_BP_EXEC);
+        CHECK(bp && bp->on_return);
+        id = bp ? bp->id : 0;
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id &&
+              dbg_pc(dbg) == 0x401035);
+        regs = dbg_regs(dbg);
+        CHECK(regs && regs->core.rax == 2 && regs->core.rsp == 0x40fed0);
+        CHECK(dbg_bp_find(dbg, 0x401000, 0)->hits == 1);
+        CHECK(eval_is(dbg, "$ret", DBG_OK, "2"));
+        CHECK(arg_of(dbg, "$ret + 1") == 3);
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id &&
+              dbg_pc(dbg) == 0x401035);
+        CHECK(dbg_bp_find(dbg, 0x401000, 0)->hits == 2);
+
+        CHECK(exec_shows(dbg, "bp 401000 \"$ret == 2 && times() == 5\"", DBG_OK,
+                         "(on return)"));
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id &&
+              dbg_pc(dbg) == 0x401035 && dbg_bp_find(dbg, 0x401000, 0)->hits == 5);
+        CHECK(exec_shows(dbg, "bp 401000 \"$ret == 3 || times() == 7\"; bp 401017", DBG_OK, NULL));
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && dbg_pc(dbg) == 0x401017);
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && dbg_pc(dbg) == 0x401017);
+        CHECK(dbg_bp_find(dbg, 0x401000, 0)->hits == 7);
+        CHECK(dbg_bp_remove(dbg, dbg_bp_find(dbg, 0x401017, 0)->id) == DBG_OK);
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id &&
+              dbg_pc(dbg) == 0x401035 && dbg_bp_find(dbg, 0x401000, 0)->hits == 7);
+
+        value = 0x401035;
+        CHECK(dbg_write_mem(dbg, EM_SPACE_VIRT, 0x40FE00, &value, 8, &done) == DBG_OK);
+        CHECK(exec_shows(dbg, ".cc sysv; bc *; bp 401050 \"$ret == 0 && $arg2 == 1 && "
+                              "times() == 2\"; r rip=401050; r rsp=40fe00; r rsi=3; r rax=0",
+                         DBG_OK, NULL));
+        CHECK(no_return_pending(dbg));
+        id = dbg_bp_find(dbg, 0x401050, 0)->id;
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg) && last_bp == id &&
+              dbg_pc(dbg) == 0x40105B);
+        regs = dbg_regs(dbg);
+        CHECK(regs && regs->core.rsp == 0x40fdf8 && (uint32_t)regs->core.rsi == 0);
+        CHECK(dbg_bp_find(dbg, 0x401050, 0)->hits == 3 && dbg->ret_frame_count == 1);
+        CHECK(exec_shows(dbg, "bc *; .cc auto", DBG_OK, NULL));
+        CHECK(no_return_pending(dbg));
+    }
+    dbg->force_soft_bp = false;
+
+    CHECK(write_args_ids("smoke_ret.ids"));
+    CHECK(exec_shows(dbg, "load smoke_ret.ids 400000; r rip=401060; r rsp=40fe00; r rcx=7; "
+                          "r rax=123400005555", DBG_OK, NULL));
+    CHECK(value_return_frame(dbg, &saved, &value, error, sizeof error) && value == 0x401035 &&
+          saved.caller_sp == 0x40fe08 && saved.pc == 0x401060);
+    CHECK(exec_shows(dbg, "r rip=401035; r rsp=40fe08; r rcx=9", DBG_OK, NULL));
+    CHECK(eval_is(dbg, "$ret == 0x123400005555", DBG_OK, "true"));
+    dbg->eval_return = &saved;
+    CHECK(dbg_eval(dbg, "$ret", &result) == DBG_OK && !strcmp(result.type, "uint32_t"));
+    CHECK(eval_is(dbg, "$ret == 0x5555", DBG_OK, "true"));
+    CHECK(eval_is(dbg, "$arg1", DBG_OK, "7"));
+    CHECK(eval_is(dbg, "times()", DBG_OK, "0"));
+    dbg->eval_return = NULL;
+    CHECK(eval_is(dbg, "$arg1", DBG_E_BADARG, NULL));
+    CHECK(exec_shows(dbg, "unload smoke_ret", DBG_OK, NULL));
+    remove("smoke_ret.ids");
+
+    CHECK(exec_shows(dbg, "ba w 4 402000 \"$ret == 1\"", DBG_E_BADARG,
+                     "only on execution breakpoints"));
+    CHECK(exec_shows(dbg, "bp 401000 \"streq($arg1, '$ret')\"", DBG_OK, NULL));
+    CHECK(!dbg_bp_find(dbg, 0x401000, 0)->on_return);
+    CHECK(exec_shows(dbg, "bp 401000 \"$retx == 1\"", DBG_OK, NULL));
+    CHECK(!dbg_bp_find(dbg, 0x401000, 0)->on_return);
+    CHECK(exec_shows(dbg, "bc *", DBG_OK, NULL));
+    CHECK(no_return_pending(dbg));
+}
+
 static int frame_reg_value(const dbg_frame_regs *frame_regs, const char *name, bool at_entry,
                            uint64_t *value)
 {
@@ -551,6 +1169,8 @@ int main(int argc, char **argv)
     r = dbg_regs(dbg);
     CHECK(r && r->core.rip == 0x401040 && r->ctrl.cr3 == 0x1000 && r->seg.cs.selector == 0x10);
 
+    ids_entry_loc_checks(dbg);
+
     /* Virtual read through the stub's page walker. */
     CHECK(dbg_read_mem(dbg, EM_SPACE_VIRT, 0x401000, buf, 4, &done) == DBG_OK && done == 4);
     CHECK(!memcmp(buf, checksum_start, 4));
@@ -663,6 +1283,11 @@ int main(int argc, char **argv)
     frame_regs_checks(dbg);
     CHECK(dbg_exec(dbg, "unload smoke_saver") == DBG_OK);
     remove("smoke_saver.ids");
+
+    arg_checks(dbg);
+    dx_checks(dbg);
+    bp_condition_checks(dbg);
+    ret_checks(dbg);
 
     CHECK(image_fingerprint(dbg, 0x401060, &fingerprint) && fingerprint != 0);
     CHECK(write_saver_ids("smoke_found.ids", fingerprint));

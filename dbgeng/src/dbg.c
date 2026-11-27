@@ -275,9 +275,13 @@ dbg_ctx *dbg_create(OPT_IN const dbg_callbacks *callbacks)
 
 void dbg_destroy(OPT_IN dbg_ctx *dbg)
 {
+    int index;
+
     if (!dbg)
         return;
     link_close(&dbg->link);
+    for (index = 0; index < dbg->bp_count; index++)
+        free((char *)dbg->bps[index].pub.condition);
     free(dbg->bps);
     free(dbg->scratch);
     sym_free_all(dbg);
@@ -1837,8 +1841,10 @@ static void process_stop(IN OUT dbg_ctx *dbg)
         dbg->frame_index = 0;
         dbg->stop_generation++;
         outcome = bp_hit(dbg);
-        if (outcome == BP_STOP_FOREIGN_EXEC || outcome == BP_STOP_FOREIGN_DATA) {
-            status = bp_skip_foreign(dbg, outcome == BP_STOP_FOREIGN_EXEC, &resumed);
+        if (outcome == BP_STOP_FOREIGN_EXEC || outcome == BP_STOP_FOREIGN_DATA ||
+            outcome == BP_STOP_FILTERED_EXEC || outcome == BP_STOP_FILTERED_DATA) {
+            status = bp_skip_foreign(dbg, outcome == BP_STOP_FOREIGN_EXEC ||
+                                              outcome == BP_STOP_FILTERED_EXEC, &resumed);
             if (status == DBG_OK && resumed)
                 return;
             if (status == DBG_OK && dbg->stop_raw)

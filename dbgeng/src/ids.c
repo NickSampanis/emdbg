@@ -173,8 +173,10 @@ static dbg_status read_types(IN OUT ids_reader *reader)
     ids_section    enumerators;
     sym_module    *module;
     sym_type      *type;
+    sym_member    *member;
     const uint8_t *record;
     uint64_t       index;
+    uint32_t       entry_loc;
     dbg_status     status;
 
     module = reader->module;
@@ -200,13 +202,19 @@ static dbg_status read_types(IN OUT ids_reader *reader)
 
     for (index = 0; index < members.count; index++) {
         record = record_at(&members, index);
-        module->members[index].name = string_at(reader, read_u32(record));
-        module->members[index].type = read_u32(record + 4);
-        module->members[index].offset = read_u64(record + 8);
-        module->members[index].bit_offset = read_u16(record + 16);
-        module->members[index].bit_size = read_u16(record + 18);
-        if (module->members[index].type >= module->pub.type_count)
-            module->members[index].type = 0;
+        member = &module->members[index];
+        member->name = string_at(reader, read_u32(record));
+        member->type = read_u32(record + 4);
+        member->offset = read_u64(record + 8);
+        member->bit_offset = read_u16(record + 16);
+        member->bit_size = read_u16(record + 18);
+        entry_loc = read_u32(record + 20);
+        if (member->type >= module->pub.type_count)
+            member->type = 0;
+        if (entry_loc && entry_loc <= module->location_count) {
+            member->has_entry_loc = true;
+            member->entry_loc = entry_loc - 1;
+        }
     }
     for (index = 0; index < enumerators.count; index++) {
         record = record_at(&enumerators, index);
@@ -218,6 +226,8 @@ static dbg_status read_types(IN OUT ids_reader *reader)
         type = &module->types[index];
         type->kind = record[0];
         type->flags = record[1];
+        type->call_conv = read_u16(record + 2) > SYM_CC_CUSTOM ? SYM_CC_UNKNOWN :
+                          (uint8_t)read_u16(record + 2);
         type->size = read_u32(record + 4);
         type->name = string_at(reader, read_u32(record + 8));
         type->target = read_u32(record + 12);
@@ -529,9 +539,9 @@ dbg_status ids_parse_v2(IN dbg_ctx *dbg, IN OUT sym_module *module, IN const uin
     if (status == DBG_OK)
         status = read_files(&reader);
     if (status == DBG_OK)
-        status = read_types(&reader);
-    if (status == DBG_OK)
         status = read_locations(&reader);
+    if (status == DBG_OK)
+        status = read_types(&reader);
     if (status == DBG_OK)
         status = read_vars(&reader, "VAR ", &module->vars, &module->var_count);
     if (status == DBG_OK)

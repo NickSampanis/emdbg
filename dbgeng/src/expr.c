@@ -338,6 +338,8 @@ static dbg_status parse_primary(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT 
         args->cursor++;
         return DBG_OK;
     }
+    if (*args->cursor == '$')
+        return value_arg(dbg, args, number);
     if (*args->cursor == '@') {
         force_reg = 1;
         args->cursor++;

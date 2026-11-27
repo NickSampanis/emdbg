@@ -34,6 +34,9 @@ const reg_def *reg_find(IN const char *name, IN size_t len);
 dbg_status     value_dx(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args);
 dbg_status     value_dt(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args);
 dbg_status     value_dv(IN OUT dbg_ctx *dbg);
+dbg_status     value_arg(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint64_t *number);
+const char    *value_call_conv_name(IN uint8_t conv);
+bool           value_call_conv_find(IN const char *name, IN size_t len, OUT uint8_t *conv);
 uint64_t       reg_get(IN const em_x86_regs *regs, IN const reg_def *reg);
 void           reg_set(IN OUT em_x86_regs *regs, IN const reg_def *reg, IN uint64_t value);
 

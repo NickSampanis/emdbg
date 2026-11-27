@@ -234,6 +234,91 @@ static int write_ids_span(const char *path)
     return 1;
 }
 
+static void check(int ok, const char *what);
+
+static int write_ids_args(const char *path)
+{
+    static blob strs, func, type, memb, loc, out;
+    struct { const char *tag; blob *b; uint32_t entry; } sections[] = {
+        { "STRS", &strs, 1 }, { "FUNC", &func, 40 }, { "TYPE", &type, 28 }, { "MEMB", &memb, 24 },
+        { "LOC ", &loc, 32 },
+    };
+    uint32_t count = (uint32_t)(sizeof sections / sizeof sections[0]);
+    uint64_t offset;
+    uint32_t i;
+    FILE    *f;
+
+    memset(&strs, 0, sizeof strs); memset(&func, 0, sizeof func); memset(&type, 0, sizeof type);
+    memset(&memb, 0, sizeof memb); memset(&loc, 0, sizeof loc); memset(&out, 0, sizeof out);
+    put8(&strs, 0);
+
+    put64v(&func, 0x1000); put64v(&func, 0x1020); put32v(&func, str_add(&strs, "hook"));
+    put32v(&func, 2);
+    for (i = 0; i < 4; i++) put32v(&func, 0);
+    put64v(&func, 0x1100); put64v(&func, 0x1120); put32v(&func, str_add(&strs, "plain"));
+    for (i = 0; i < 5; i++) put32v(&func, 0);
+
+    put8(&type, 0); put8(&type, 0); put16v(&type, 0);
+    for (i = 0; i < 6; i++) put32v(&type, 0);
+    put8(&type, SYM_TYPE_UINT); put8(&type, 0); put16v(&type, 0); put32v(&type, 4);
+    put32v(&type, str_add(&strs, "uint32_t"));
+    for (i = 0; i < 4; i++) put32v(&type, 0);
+    put8(&type, SYM_TYPE_FUNCTION); put8(&type, 0); put16v(&type, SYM_CC_SYSV_X64);
+    for (i = 0; i < 4; i++) put32v(&type, 0);
+    put32v(&type, 0); put32v(&type, 2);
+
+    put32v(&memb, str_add(&strs, "Count")); put32v(&memb, 1); put64v(&memb, 0);
+    put16v(&memb, 0); put16v(&memb, 0); put32v(&memb, 1);
+    put32v(&memb, str_add(&strs, "Context")); put32v(&memb, 0); put64v(&memb, 1);
+    put16v(&memb, 0); put16v(&memb, 0); put32v(&memb, 0);
+
+    put8(&loc, SYM_LOC_REGISTER); put8(&loc, 0); put16v(&loc, 0);
+    put32v(&loc, str_add(&strs, "rcx")); put64v(&loc, 0); put64v(&loc, 0); put64v(&loc, 0);
+
+    put_bytes(&out, "EIDS", 4); put32v(&out, 2); put32v(&out, count); put32v(&out, 0);
+    put64v(&out, 0x2000);
+    offset = 24 + 24 * (uint64_t)count;
+    for (i = 0; i < count; i++) {
+        put_bytes(&out, sections[i].tag, 4);
+        put32v(&out, sections[i].entry);
+        put64v(&out, offset);
+        put64v(&out, sections[i].b->len);
+        offset += sections[i].b->len;
+    }
+    for (i = 0; i < count; i++)
+        put_bytes(&out, sections[i].b->data, sections[i].b->len);
+
+    f = fopen(path, "wb");
+    if (!f)
+        return 0;
+    fwrite(out.data, 1, out.len, f);
+    fclose(f);
+    return 1;
+}
+
+static void arg_tests(dbg_ctx *dbg)
+{
+    EXPECT("? $arg0",               DBG_E_BADARG, "expected $ret, or $arg1 to $arg32");
+    EXPECT("? $arg33",              DBG_E_BADARG, "expected $ret, or $arg1 to $arg32");
+    EXPECT("? $args",               DBG_E_BADARG, "expected $ret, or $arg1 to $arg32");
+    EXPECT("? $arg1x",              DBG_E_BADARG, "expected $ret, or $arg1 to $arg32");
+    EXPECT(".cc sysv; .cc",         DBG_OK, "default: sysv");
+    EXPECT(".cc auto; .cc",         DBG_OK, "default: auto");
+    EXPECT(".cc bogus",             DBG_E_BADARG, "unknown calling convention 'bogus'");
+    EXPECT(".cc nosuch ms",         DBG_E_BADARG, "no module named 'nosuch'");
+
+    if (!write_ids_args("exec_test_args.ids")) {
+        check(0, "cannot write the argument test file");
+        return;
+    }
+    EXPECT("load exec_test_args.ids 700000", DBG_OK, "2 functions");
+    EXPECT(".cc EXEC_TEST_ARGS regparm3; .cc", DBG_OK, "exec_test_args: regparm3");
+    EXPECT(".cc exec_test_args bogus", DBG_E_BADARG, "unknown calling convention 'bogus'");
+    EXPECT(".cc exec_test_args auto; .cc", DBG_OK, "default: auto\n");
+    EXPECT("unload exec_test_args", DBG_OK, NULL);
+    remove("exec_test_args.ids");
+}
+
 static void check(int ok, const char *what)
 {
     if (!ok) {
@@ -534,6 +619,7 @@ int main(void)
 
     symbol_tests(dbg);
     ids_v2_tests(dbg);
+    arg_tests(dbg);
     inline_tests();
 
     /* state checks */

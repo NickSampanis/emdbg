@@ -150,6 +150,7 @@ typedef enum dbg_flow {
 } dbg_flow;
 
 #define DBG_INSN_TEXT 96
+#define DBG_VALUE_TEXT 512
 
 typedef struct dbg_insn {
     uint64_t addr;
@@ -192,6 +193,8 @@ typedef struct dbg_bp {
     uint32_t   hits;
     uint8_t    space;         /* dbg_space: host, or the current guest (vbp) */
     dbg_status plant_status;
+    const char *condition;
+    bool       on_return;     /* the condition uses $ret: it is checked when the call returns */
 } dbg_bp;
 
 dbg_status    dbg_bp_add_cpu(IN OUT dbg_ctx *dbg, IN uint8_t type, IN uint64_t addr,
@@ -199,6 +202,7 @@ dbg_status    dbg_bp_add_cpu(IN OUT dbg_ctx *dbg, IN uint8_t type, IN uint64_t a
 dbg_status    dbg_bp_set_cpu(IN OUT dbg_ctx *dbg, IN uint32_t id, IN uint16_t cpu);
 dbg_status    dbg_bp_remove(IN OUT dbg_ctx *dbg, IN uint32_t id);
 dbg_status    dbg_bp_enable(IN OUT dbg_ctx *dbg, IN uint32_t id, IN bool enable);
+dbg_status    dbg_bp_set_condition(IN OUT dbg_ctx *dbg, IN uint32_t id, OPT_IN const char *condition);
 
 int           dbg_bp_count(IN const dbg_ctx *dbg);
 const dbg_bp *dbg_bp_get(IN const dbg_ctx *dbg, IN int index);
@@ -395,7 +399,7 @@ dbg_status  dbg_get_frame_regs(IN OUT dbg_ctx *dbg, OUT dbg_frame_regs *frame_re
 
 typedef struct dbg_eval_result {
     char type[128];
-    char value[256];
+    char value[DBG_VALUE_TEXT];
     bool expandable;
 } dbg_eval_result;
 

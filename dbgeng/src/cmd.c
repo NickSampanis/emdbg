@@ -9,6 +9,7 @@
 #include <time.h>
 
 #define MAX_LINE        1024
+#define BP_CONDITION_MAX MAX_LINE
 #define MAX_DUMP_BYTES  0x100000u
 #define MAX_EDIT_VALUES 256
 #define MAX_SYMBOL_LINES 500
@@ -610,11 +611,41 @@ static void print_bp_added(IN dbg_ctx *dbg, IN uint32_t id)
     len = strlen(note);
     cpu_note(bp->cpu, note + len, sizeof note - len);
     if (bp->type == EM_BP_EXEC)
-        dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u at %s [%s]%s\n", id, addr_text,
-                dbg_bp_where(dbg, id), note);
+        dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u at %s [%s]%s%s%s%s\n", id, addr_text,
+                dbg_bp_where(dbg, id), note, bp->condition ? "  if " : "",
+                bp->condition ? bp->condition : "", bp->on_return ? "  (on return)" : "");
     else
-        dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u at %s, %s %u byte(s) [%s]%s\n", id,
-                addr_text, bp_type_name(bp->type), bp->len, dbg_bp_where(dbg, id), note);
+        dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u at %s, %s %u byte(s) [%s]%s%s%s\n", id,
+                addr_text, bp_type_name(bp->type), bp->len, dbg_bp_where(dbg, id), note,
+                bp->condition ? "  if " : "", bp->condition ? bp->condition : "");
+}
+
+static dbg_status arg_condition(IN OUT cmd_args *args, OUT char *buf, IN size_t cap,
+                                OUT bool *given)
+{
+    const char *open;
+    const char *close;
+    size_t      len;
+
+    *given = false;
+    buf[0] = '\0';
+    cmd_skip_ws(args);
+    if (*args->cursor != '"')
+        return DBG_OK;
+    open = args->cursor;
+    close = strchr(open + 1, '"');
+    if (!close)
+        return cmd_fail(args, open, "the condition has no closing '\"' (write strings in "
+                        "it as 'text')");
+    len = (size_t)(close - open - 1);
+    if (len >= cap)
+        return cmd_fail(args, open, "the condition is longer than %u characters",
+                        (unsigned)(cap - 1));
+    memcpy(buf, open + 1, len);
+    buf[len] = '\0';
+    args->cursor = close + 1;
+    *given = true;
+    return arg_end(args);
 }
 
 /* Checks if the breakpoint is for one core or for all of them */
@@ -639,13 +670,17 @@ static dbg_status bp_cpu_from_args(IN dbg_ctx *dbg, IN OUT cmd_args *args, OUT u
 
 /* Adds a bp to one core or all of them, if bp exists replace the core owner */
 static dbg_status add_bp(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uint8_t type,
-                         IN uint64_t addr, IN uint8_t len)
+                         IN uint64_t addr, IN uint8_t len, IN const char *condition,
+                         IN bool condition_given)
 {
-    bp_entry  *existing;
-    uint16_t   cpu;
-    uint32_t   id;
-    dbg_status status;
+    const dbg_bp *bp;
+    bp_entry     *existing;
+    uint16_t      cpu;
+    uint32_t      id;
+    dbg_status    status;
 
+    if (condition_given && type != EM_BP_EXEC && value_uses_ret(condition))
+        return cmd_fail(args, NULL, "$ret works only on execution breakpoints (bp, ba e)");
     status = bp_cpu_from_args(dbg, args, &cpu);
     if (status != DBG_OK)
         return status;
@@ -657,9 +692,19 @@ static dbg_status add_bp(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uint8_t 
             dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u now stops every processor\n", id);
         else if (status == DBG_OK)
             dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u now stops only CPU %x\n", id, cpu);
+        if (status == DBG_OK && condition_given)
+            status = dbg_bp_set_condition(dbg, id, condition);
+        bp = status == DBG_OK && condition_given ? bp_with_id(dbg, id) : NULL;
+        if (bp)
+            dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u %s%s%s\n", id,
+                    bp->condition ? "stops if " : "stops every time",
+                    bp->condition ? bp->condition : "",
+                    bp->on_return ? " when the call returns" : "");
         return status;
     }
     status = dbg_bp_add_cpu(dbg, type, addr, len, cpu, &id);
+    if (status == DBG_OK && condition_given)
+        status = dbg_bp_set_condition(dbg, id, condition);
     if (status == DBG_OK)
         print_bp_added(dbg, id);
     return status;
@@ -667,7 +712,9 @@ static dbg_status add_bp(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uint8_t 
 
 static dbg_status cmd_bp(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
+    char       condition[BP_CONDITION_MAX];
     uint64_t   addr;
+    bool       condition_given;
     dbg_status status;
 
     (void)arg;
@@ -675,18 +722,22 @@ static dbg_status cmd_bp(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_
         return cmd_fail(args, NULL, "expected an address");
     status = expr_eval(dbg, args, &addr);
     if (status == DBG_OK)
+        status = arg_condition(args, condition, sizeof condition, &condition_given);
+    if (status == DBG_OK)
         status = arg_end(args);
     if (status != DBG_OK)
         return status;
-    return add_bp(dbg, args, EM_BP_EXEC, addr, 1);
+    return add_bp(dbg, args, EM_BP_EXEC, addr, 1, condition, condition_given);
 }
 
 static dbg_status cmd_ba(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     const char *size_at;
+    char        condition[BP_CONDITION_MAX];
     uint64_t    size;
     uint64_t    addr;
     uint8_t     type;
+    bool        condition_given;
     dbg_status  status;
 
     (void)arg;
@@ -725,12 +776,14 @@ static dbg_status cmd_ba(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_
         return cmd_fail(args, NULL, "expected an address");
     status = expr_eval(dbg, args, &addr);
     if (status == DBG_OK)
+        status = arg_condition(args, condition, sizeof condition, &condition_given);
+    if (status == DBG_OK)
         status = arg_end(args);
     if (status != DBG_OK)
         return status;
     if (addr & (size - 1))
         return cmd_fail(args, NULL, "address must be aligned to the size");
-    return add_bp(dbg, args, type, addr, (uint8_t)size);
+    return add_bp(dbg, args, type, addr, (uint8_t)size, condition, condition_given);
 }
 
 static dbg_status cmd_bl(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
@@ -759,9 +812,11 @@ static dbg_status cmd_bl(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t ar
         if (!dbg_sym_format(dbg, bp->addr, site, sizeof site))
             site[0] = '\0';
         state = !bp->enabled ? 'd' : dbg_bp_pending(bp) ? 'p' : 'e';
-        dbg_out(dbg, DBG_OUT_NORMAL, " %3u %c %s  %-6s %u  hits %-5u [%s]%s%s%s\n", bp->id,
+        dbg_out(dbg, DBG_OUT_NORMAL, " %3u %c %s  %-6s %u  hits %-5u [%s]%s%s%s%s%s%s\n", bp->id,
                 state, addr_text, bp_type_name(bp->type), bp->len, bp->hits,
-                dbg_bp_where(dbg, bp->id), note, site[0] ? "  " : "", site);
+                dbg_bp_where(dbg, bp->id), note, site[0] ? "  " : "", site,
+                bp->condition ? "  if " : "", bp->condition ? bp->condition : "",
+                bp->on_return ? "  (on return)" : "");
     }
     return DBG_OK;
 }
@@ -1998,6 +2053,60 @@ static dbg_status cmd_unload(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uint
     return cmd_fail(args, arg_at, "no loaded module at %" PRIx64 " (see lm)", addr);
 }
 
+#define CALL_CONV_NAMES "auto, cdecl, stdcall, fastcall, thiscall, regparm3, ms or sysv"
+
+static dbg_status cmd_call_conv(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    const char *module_at;
+    const char *conv_at;
+    char        module_name[256];
+    char        conv_name[32];
+    uint8_t     conv;
+    dbg_status  status;
+    int         index;
+    int         found;
+
+    (void)arg;
+    if (cmd_at_end(args)) {
+        dbg_out(dbg, DBG_OUT_NORMAL, "default: %s\n",
+                value_call_conv_name(dbg->call_conv_default));
+        for (index = 0; index < dbg->module_count; index++)
+            if (dbg->modules[index].call_conv_override)
+                dbg_out(dbg, DBG_OUT_NORMAL, "%s: %s\n", dbg->modules[index].pub.name,
+                        value_call_conv_name(dbg->modules[index].call_conv_override));
+        return DBG_OK;
+    }
+    cmd_skip_ws(args);
+    module_at = args->cursor;
+    arg_word(args, module_name, sizeof module_name);
+    if (cmd_at_end(args)) {
+        if (!value_call_conv_find(module_name, strlen(module_name), &conv))
+            return cmd_fail(args, module_at, "unknown calling convention '%s' (" CALL_CONV_NAMES
+                            ")", module_name);
+        dbg->call_conv_default = conv;
+        return DBG_OK;
+    }
+    cmd_skip_ws(args);
+    conv_at = args->cursor;
+    arg_word(args, conv_name, sizeof conv_name);
+    status = arg_end(args);
+    if (status != DBG_OK)
+        return status;
+    if (!value_call_conv_find(conv_name, strlen(conv_name), &conv))
+        return cmd_fail(args, conv_at, "unknown calling convention '%s' (" CALL_CONV_NAMES ")",
+                        conv_name);
+    found = 0;
+    for (index = 0; index < dbg->module_count; index++) {
+        if (!same_name(dbg->modules[index].pub.name, module_name))
+            continue;
+        dbg->modules[index].call_conv_override = conv;
+        found++;
+    }
+    if (!found)
+        return cmd_fail(args, module_at, "no module named '%s' has symbols (see lm)", module_name);
+    return DBG_OK;
+}
+
 static dbg_status cmd_lm(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     const dbg_module *module;
@@ -2721,9 +2830,10 @@ static const cmd_def commands[] = {
     { "pause",       cmd_pause,      0,                       CMD_TARGET,
       "pause",                      "pause the running target" },
     { "bp",          cmd_bp,         0,                       CMD_CPU_FILTER | CMD_VM,
-      "bp <addr>",                  "add an execute breakpoint (~<n> bp: only processor n stops)" },
+      "bp <addr> [\"cond\"]",        "add an execute breakpoint (~<n> bp: only processor n "
+                                    "stops); it stops only when the dx condition is true" },
     { "ba",          cmd_ba,         0,                       CMD_CPU_FILTER,
-      "ba <e|r|w|a> <size> <addr>", "add a data / hardware breakpoint" },
+      "ba <e|r|w|a> <size> <addr> [\"cond\"]", "add a data / hardware breakpoint" },
     { "bl",          cmd_bl,         0,                       0,
       "bl",                         "list breakpoints" },
     { "bc",          cmd_bc,         0,                       0,
@@ -2790,6 +2900,8 @@ static const cmd_def commands[] = {
       "unload <module|addr|*>",     "unload a module's symbols (by name, an address in it, or all)" },
     { "lm",          cmd_lm,         0,                       0,
       "lm",                         "list modules with symbols" },
+    { ".cc",         cmd_call_conv,  0,                       0,
+      ".cc [module] [conv|auto]",   "calling convention $argN assumes, for all code or a module" },
     { "ln",          cmd_ln,         0,                       0,
       "ln [addr]",                  "nearest symbol and source line" },
     { "k",           cmd_stack,      STACK_PLAIN,             CMD_STOPPED | CMD_VM | CMD_EXEC_CTX,
@@ -2805,7 +2917,8 @@ static const cmd_def commands[] = {
     { "dv",          cmd_dv,         0,                       CMD_STOPPED,
       "dv",                         "locals and parameters of the current function" },
     { "dx",          cmd_dx,         0,                       CMD_TARGET,
-      "dx <expr>",                  "show a variable: name, a.b, p->b, a[n], *p, &a" },
+      "dx <expr>",                  "evaluate a C expression: a.b, p->b, a[n], *p, &a, (T *)x, "
+                                    "operators, streq(), times()" },
     { "dt",          cmd_dt,         0,                       0,
       "dt [-r[n]] [module!]type [addr]", "show a type's members, or the memory at addr as that "
                                          "type; -r expands nested structs" },
@@ -2843,7 +2956,18 @@ static dbg_status cmd_help(IN dbg_ctx *dbg, IN cmd_args *args, IN uintptr_t arg)
     dbg_out(dbg, DBG_OUT_NORMAL,
             "Expressions: numbers are hex (0n10 decimal, 0y101 binary), registers (rax, @eax),\n"
             "  + - * / %% << >> & | ^ == != < > ~ !, poi(addr) by() wo() dwo() qwo(),\n"
-            "  symbols as function, module!function or module.\n"
+            "  symbols as function, module!function or module, $arg1..$arg32 (the arguments\n"
+            "  the function was called with; register ones only on its first instruction),\n"
+            "  $ret (rax, eax in 32-bit code).\n"
+            "dx expressions are C: numbers are decimal (0x hex), casts (T *)x, the operators\n"
+            "  of C without assignment, && and || stop early, streq(x, \"text\") or L\"text\"\n"
+            "  compares a char or wchar_t string or a UNICODE_STRING, ignoring case (* matches\n"
+            "  any run of characters, ? one, \\* and \\? themselves), times() is how often\n"
+            "  the breakpoint that stopped the target has been hit.\n"
+            "Breakpoint conditions: bp <addr> \"<dx expr>\" stops when it is true. One that uses\n"
+            "  $ret is checked when the call returns: $ret is the return value (typed when\n"
+            "  symbols give the prototype), while $argN, parameters and times() are as they\n"
+            "  were at the call; the target stops at the return address.\n"
             "Guest (VMX): prefix v for the current guest's virtual addresses and registers\n"
             "  (vdb, veb, vu, vub, v?, vr, vk, vbp, !vpte) and !v for its physical addresses\n"
             "  (!vdb, !veb). Stopped in the guest, k and find show the guest, u and ub do\n"

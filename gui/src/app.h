@@ -62,7 +62,7 @@ typedef struct eval_node {
     char     name[64];
     char     expr[APP_EXPR_SIZE];
     char     type[128];
-    char     value[256];
+    char     value[DBG_VALUE_TEXT];
     bool     ok;
     bool     expandable;
     bool     children_loaded;

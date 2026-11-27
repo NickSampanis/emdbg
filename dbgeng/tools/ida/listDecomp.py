@@ -20,9 +20,16 @@ Addresses are RVAs (offsets from the image base). Type index 0 means "unknown".
     FUNC  u64 start, u64 end, u32 name, u32 type, u32 first_var, u32 var_count,
           u32 first_cfa, u32 cfa_count
     LINE  u64 start, u64 end, u32 line, u32 file           [start, end), 1-based line
-    TYPE  u8 kind, u8 flags, u16 reserved, u32 size, u32 name, u32 target, u32 count,
+    TYPE  u8 kind, u8 flags, u16 call_conv, u32 size, u32 name, u32 target, u32 count,
           u32 first_member, u32 member_count
-    MEMB  u32 name, u32 type, u64 offset, u16 bit_offset, u16 bit_size, u32 reserved
+          call_conv (functions only): 0 unknown, 1 cdecl, 2 stdcall, 3 fastcall,
+          4 thiscall, 5 Microsoft x64, 6 System V x64, 7 custom (__usercall and the
+          like: only the parameters' entry locations describe it)
+    MEMB  u32 name, u32 type, u64 offset, u16 bit_offset, u16 bit_size, u32 entry_loc
+          A function type's members are its parameters, offset is the parameter index.
+          entry_loc (parameters only): 1 + the index of the LOC record holding the
+          parameter at the function's first instruction, 0 = unknown. A stack
+          parameter is CFA-relative: the CFA is the stack pointer before the call.
     ENUM  u32 name, u32 reserved, i64 value
     VAR   u32 name, u32 type, u32 flags, u32 first_loc, u32 loc_count, u32 reserved,
           u64 scope_start, u64 scope_end                  scope 0,0 = whole function
@@ -58,6 +65,7 @@ import ida_frame
 import ida_funcs
 import ida_hexrays
 import ida_ida
+import ida_idp
 import ida_lines
 import ida_nalt
 import ida_segment
@@ -76,6 +84,21 @@ TF_CONST, TF_VOLATILE, TF_CHAR, TF_FORWARD, TF_VARARGS = 1, 2, 4, 8, 16
 V_PARAM, V_LOCAL, V_GLOBAL, V_STATIC = 1, 2, 4, 8
 
 L_NONE, L_ABSOLUTE, L_CFA, L_REG_RELATIVE, L_REGISTER, L_VALUE = range(6)
+
+CC_UNKNOWN, CC_CDECL, CC_STDCALL, CC_FASTCALL, CC_THISCALL, CC_MS_X64, CC_SYSV_X64, \
+    CC_CUSTOM = range(8)
+
+IDA_CC_CUSTOM = (ida_typeinf.CM_CC_SPECIAL, ida_typeinf.CM_CC_SPECIALE,
+                 ida_typeinf.CM_CC_SPECIALP)
+IDA_CC_32 = {
+    ida_typeinf.CM_CC_CDECL: CC_CDECL,
+    ida_typeinf.CM_CC_ELLIPSIS: CC_CDECL,
+    ida_typeinf.CM_CC_STDCALL: CC_STDCALL,
+    ida_typeinf.CM_CC_FASTCALL: CC_FASTCALL,
+    ida_typeinf.CM_CC_THISCALL: CC_THISCALL,
+}
+MS_X64_ARGS = ("rcx", "rdx", "r8", "r9")
+SYSV_X64_ARGS = ("rdi", "rsi")
 
 RECORDS = {
     b"FILE": "<I",
@@ -512,15 +535,49 @@ class Symbols:
 
     def describe_function(self, tif, flags, size, name):
         details = ida_typeinf.func_type_data_t()
-        if not tif.get_func_details(details):
+        if not tif.get_func_details(details, ida_typeinf.GTD_CALC_ARGLOCS):
             return (T_FUNCTION, flags, 0, 0, name, 0, 0, 0, 0)
+        if details.cc & ida_typeinf.CM_CC_MASK == ida_typeinf.CM_CC_ELLIPSIS:
+            flags |= TF_VARARGS
         result = self.type_id(details.rettype)
         params = []
+        registers = []
         for index, param in enumerate(details):
-            params.append((self.string(param.name), self.type_id(param.type), index, 0, 0, 0))
+            location = self.entry_location(param.argloc)
+            entry_loc = 0
+            if location:
+                entry_loc = self.add_location(*location) + 1
+                if location[0] == L_REGISTER:
+                    registers.append(location[1])
+            params.append((self.string(param.name), self.type_id(param.type), index, 0, 0,
+                           entry_loc))
         first = len(self.sections[b"MEMB"])
         self.sections[b"MEMB"].extend(params)
-        return (T_FUNCTION, flags, 0, 0, name, result, 0, first, len(params))
+        return (T_FUNCTION, flags, self.calling_convention(details.cc, registers), 0, name,
+                result, 0, first, len(params))
+
+    def entry_location(self, argloc):
+        if argloc.is_reg1() and argloc.regoff() == 0:
+            register = ida_idp.get_reg_name(argloc.reg1(), self.pointer_size)
+            if register:
+                return (L_REGISTER, register.lower(), 0)
+        elif argloc.is_stkoff():
+            return (L_CFA, "", argloc.stkoff())
+        return None
+
+    def calling_convention(self, ida_cc, registers):
+        ida_cc &= ida_typeinf.CM_CC_MASK
+        if ida_cc in IDA_CC_CUSTOM:
+            return CC_CUSTOM
+        if not self.wide:
+            return IDA_CC_32.get(ida_cc, CC_UNKNOWN)
+        if registers and registers[0] in MS_X64_ARGS:
+            return CC_MS_X64
+        if registers and registers[0] in SYSV_X64_ARGS:
+            return CC_SYSV_X64
+        if ida_ida.inf_get_filetype() in (ida_ida.f_ELF, ida_ida.f_MACHO):
+            return CC_SYSV_X64
+        return CC_MS_X64
 
     def sized_type(self, size):
         if size in (1, 2, 4, 8):
@@ -534,10 +591,13 @@ class Symbols:
 
     # --- variables ----------------------------------------------------------------
 
-    def add_var(self, tag, name, type_index, flags, location):
-        kind, reg, offset = location
+    def add_location(self, kind, reg, offset):
         loc_index = len(self.sections[b"LOC "])
         self.sections[b"LOC "].append((kind, 0, 0, self.string(reg), offset, 0, 0))
+        return loc_index
+
+    def add_var(self, tag, name, type_index, flags, location):
+        loc_index = self.add_location(*location)
         self.sections[tag].append((self.string(name), type_index, flags, loc_index, 1, 0, 0, 0))
 
     def function_vars(self, cfunc, pfn):
@@ -642,6 +702,10 @@ def export():
                 first_var, var_count = symbols.function_vars(cfunc, pfn)
                 tif = ida_typeinf.tinfo_t()
                 if cfunc.get_func_type(tif):
+                    func_type = symbols.type_id(tif)
+            else:
+                tif = ida_typeinf.tinfo_t()
+                if ida_nalt.get_tinfo(tif, func_ea) and tif.is_func():
                     func_type = symbols.type_id(tif)
             first_cfa, cfa_count = symbols.function_cfa(func_ea, pfn)
             symbols.sections[b"FUNC"].append((func_ea - base, pfn.end_ea - base,
