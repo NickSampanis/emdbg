@@ -455,3 +455,13 @@ bool dbg_get_source_step(IN const dbg_ctx *dbg)
 {
     return dbg->source_step;
 }
+
+void dbg_set_vm_follow(IN OUT dbg_ctx *dbg, IN bool on)
+{
+    dbg->vm_follow = on;
+}
+
+bool dbg_get_vm_follow(IN const dbg_ctx *dbg)
+{
+    return dbg->vm_follow;
+}

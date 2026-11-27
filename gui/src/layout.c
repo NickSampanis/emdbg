@@ -484,6 +484,7 @@ void app_draw_bp_mark(ImVec2 min, float h, const dbg_bp *bp, uint16_t cpu)
     ImDrawList *draw_list;
     ImVec2      center;
     ImU32       color;
+    char        state[48];
 
     draw_list = igGetWindowDrawList();
     center = v2(min.x + h * 0.5f, min.y + h * 0.5f);
@@ -494,11 +495,16 @@ void app_draw_bp_mark(ImVec2 min, float h, const dbg_bp *bp, uint16_t cpu)
         ImDrawList_AddCircle(draw_list, center, h * 0.32f, color, 0, 1.5f);
     if (!igIsMouseHoveringRect(min, v2(min.x + h, min.y + h), true))
         return;
-    if (bp->cpu == EM_CPU_ALL)
-        igSetTooltip("Breakpoint %u%s", bp->id, bp->enabled ? "" : " (disabled)");
+    if (!bp->enabled)
+        snprintf(state, sizeof state, " (disabled)");
+    else if (dbg_bp_pending(bp))
+        snprintf(state, sizeof state, " (pending: %s)", dbg_bp_pending(bp));
     else
-        igSetTooltip("Breakpoint %u: CPU %u only%s", bp->id, bp->cpu,
-                     bp->enabled ? "" : " (disabled)");
+        state[0] = '\0';
+    if (bp->cpu == EM_CPU_ALL)
+        igSetTooltip("Breakpoint %u%s", bp->id, state);
+    else
+        igSetTooltip("Breakpoint %u: CPU %u only%s", bp->id, bp->cpu, state);
 }
 
 /* Breakpoint items of the disassembly and source menus, for the code at addr. */
@@ -696,6 +702,9 @@ static void main_menu(app_state *app)
         if (igMenuItem_Bool("Step by source line", NULL,
                             app->dbg && dbg_get_source_step(app->dbg), app->dbg != NULL))
             app_exec(app, NULL, dbg_get_source_step(app->dbg) ? "l-t" : "l+t");
+        if (igMenuItem_Bool("Steps follow VM entry / exit", NULL,
+                            app->dbg && dbg_get_vm_follow(app->dbg), app->dbg != NULL))
+            app_exec(app, NULL, dbg_get_vm_follow(app->dbg) ? ".vmstep stay" : ".vmstep follow");
         igEndMenu();
     }
     igEndMainMenuBar();
@@ -785,6 +794,7 @@ static void toolbar_contents(app_state *app)
     const em_hello_rep *target = app->dbg ? dbg_target(app->dbg) : NULL;
     bool                connected = target != NULL;
     bool                source_mode;
+    bool                vm_follow;
     bool                held;
     bool                can_goto;
     bool                do_goto;
@@ -867,6 +877,23 @@ static void toolbar_contents(app_state *app)
         igPopStyleColor(1);
     if (igIsItemHovered(0))
         igSetTooltip("Steps go by %s. Click to switch.", source_mode ? "source line" : "instruction");
+    igSameLine(0, -1);
+
+    /* VM step mode: steps across VM entry / exit stay in their space or follow the cpu. */
+    vm_follow = app->dbg && dbg_get_vm_follow(app->dbg);
+    if (vm_follow)
+        igPushStyleColor_U32(ImGuiCol_Button, igGetColorU32_Col(ImGuiCol_ButtonActive, 1.0f));
+    if (igButton(vm_follow ? "VM: follow" : "VM: stay", v2(igGetFontSize() * 6, 0)) && app->dbg)
+        app_exec(app, NULL, vm_follow ? ".vmstep stay" : ".vmstep follow");
+    if (vm_follow)
+        igPopStyleColor(1);
+    if (igIsItemHovered(0))
+        igSetTooltip("%s", vm_follow
+                               ? "Steps follow the cpu: vmlaunch / vmresume step into the guest, "
+                                 "a guest step that exits stops at the host rip. Click to switch."
+                               : "Steps stay in their space: vmlaunch / vmresume run to the VM "
+                                 "exit at the host rip, a guest step that exits runs to the "
+                                 "guest's next instruction. Click to switch.");
     igSameLine(0, -1);
 
     igSeparatorEx(ImGuiSeparatorFlags_Vertical, 1.0f);

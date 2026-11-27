@@ -48,9 +48,12 @@ typedef struct vm_step {
     bool     active;
     bool     waiting;
     bool     next_known;
+    bool     follow;
+    bool     entry;
     uint16_t cpu;
     uint64_t start_pc;
     uint64_t next_pc;
+    uint64_t host_rip;
     uint64_t eptp;
     uint32_t exit_reason;
     bool     have_exit_reason;
@@ -70,6 +73,7 @@ typedef struct bp_entry {
     uint8_t   orig;
     bool      soft_phys;
     uint64_t  soft_hpa;
+    uint64_t  eptp;
 } bp_entry;
 
 typedef struct bp_site {
@@ -511,6 +515,7 @@ struct dbg_ctx {
     uint32_t      frame_index;
     bool          temp_hit;
     bool          source_step;
+    bool          vm_follow;
     step_plan     plan;
 
     uint32_t      stop_generation;

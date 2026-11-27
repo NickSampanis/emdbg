@@ -21,6 +21,8 @@ void source_free(cpu_view *view)
     view->src_lines = NULL;
     view->src_in_comment = NULL;
     view->src_line_count = 0;
+    view->src_top = 0;
+    view->src_wheel = 0;
 }
 
 static char *read_whole_file(const char *path, size_t *size)
@@ -452,117 +454,233 @@ static uint32_t find_bar(cpu_view *view, bool focused)
     return found;
 }
 
-/* Draws the file; returns the line double-clicked, or 0. */
+static uint32_t max_top(const cpu_view *view, uint32_t visible)
+{
+    return view->src_line_count > visible ? view->src_line_count - visible : 0;
+}
+
+/* Moves the first line drawn by delta lines, keeping the last page full. */
+static void scroll_by(cpu_view *view, int64_t delta, uint32_t visible)
+{
+    int64_t top;
+
+    top = (int64_t)view->src_top + delta;
+    if (top < 0)
+        top = 0;
+    if (top > (int64_t)max_top(view, visible))
+        top = (int64_t)max_top(view, visible);
+    view->src_top = (uint32_t)top;
+}
+
+/* Wheel over the pane, PgUp / PgDn and Ctrl+Home / Ctrl+End while it has the keyboard. */
+static void scroll_input(cpu_view *view, uint32_t visible, float row_height)
+{
+    ImGuiIO *io;
+    int      lines;
+
+    io = igGetIO_Nil();
+    if (igIsWindowHovered(0) && io->MouseWheel != 0 && row_height > 0) {
+        view->src_wheel -= io->MouseWheel * 5.0f * igGetFontSize() / row_height;
+        lines = (int)view->src_wheel;
+        view->src_wheel -= (float)lines;
+        scroll_by(view, lines, visible);
+    }
+    if (!igIsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) || igIsAnyItemActive())
+        return;
+    if (igIsKeyPressed_Bool(ImGuiKey_PageUp, true))
+        scroll_by(view, -(int64_t)visible, visible);
+    if (igIsKeyPressed_Bool(ImGuiKey_PageDown, true))
+        scroll_by(view, visible, visible);
+    if (igIsKeyChordPressed_Nil(ImGuiMod_Ctrl | ImGuiKey_Home))
+        view->src_top = 0;
+    if (igIsKeyChordPressed_Nil(ImGuiMod_Ctrl | ImGuiKey_End))
+        view->src_top = max_top(view, visible);
+}
+
+/* The file's scrollbar, drawn by hand at pos: the grab spans the visible lines. */
+static void scrollbar(cpu_view *view, ImVec2 pos, float width, float height, uint32_t visible)
+{
+    ImGuiStyle *style;
+    ImDrawList *draw;
+    ImVec2      mouse;
+    ImU32       grab_color;
+    uint32_t    last_top;
+    double      fraction;
+    float       grab_height;
+    float       grab_y;
+    float       travel;
+    bool        active;
+    bool        over_grab;
+
+    style = igGetStyle();
+    last_top = max_top(view, visible);
+    grab_height = height * (float)((double)visible / (double)view->src_line_count);
+    if (grab_height < style->GrabMinSize)
+        grab_height = style->GrabMinSize;
+    if (grab_height > height)
+        grab_height = height;
+    travel = height - grab_height;
+    grab_y = pos.y + (last_top ? (float)((double)view->src_top / last_top * travel) : 0);
+
+    igSetCursorScreenPos(pos);
+    igInvisibleButton("##src_scroll", v2(width, height), 0);
+    active = igIsItemActive();
+    mouse = igGetMousePos();
+    over_grab = mouse.y >= grab_y && mouse.y < grab_y + grab_height;
+    if (igIsItemActivated())
+        view->src_grab_offset = over_grab ? mouse.y - grab_y : grab_height * 0.5f;
+    if (active && last_top && travel > 0) {
+        fraction = (double)(mouse.y - pos.y - view->src_grab_offset) / travel;
+        if (fraction < 0)
+            fraction = 0;
+        if (fraction > 1)
+            fraction = 1;
+        view->src_top = (uint32_t)(fraction * last_top + 0.5);
+        grab_y = pos.y + (float)(fraction * travel);
+    }
+
+    if (active)
+        grab_color = igGetColorU32_Col(ImGuiCol_ScrollbarGrabActive, 1.0f);
+    else if (igIsItemHovered(0) && over_grab)
+        grab_color = igGetColorU32_Col(ImGuiCol_ScrollbarGrabHovered, 1.0f);
+    else
+        grab_color = igGetColorU32_Col(ImGuiCol_ScrollbarGrab, 1.0f);
+    draw = igGetWindowDrawList();
+    ImDrawList_AddRectFilled(draw, pos, v2(pos.x + width, pos.y + height),
+                             igGetColorU32_Col(ImGuiCol_ScrollbarBg, 1.0f), 0, 0);
+    ImDrawList_AddRectFilled(draw, v2(pos.x + 2, grab_y), v2(pos.x + width - 2, grab_y + grab_height),
+                             grab_color, style->ScrollbarRounding, 0);
+}
+
+/* Draws the lines that fit, from view->src_top; returns the line double-clicked, or 0. The
+ * table does not scroll itself: a file of a million lines is taller than a float can place
+ * to the pixel. */
 static uint32_t draw_lines(app_state *app, cpu_view *view, uint32_t scroll_line)
 {
-    ImGuiTableFlags   flags;
-    ImGuiListClipper *clipper;
-    uint32_t          bp_lines[MAX_BP_LINES];
-    dbg_bp            bp_list[MAX_BP_LINES];
-    int               bp_count;
-    int               bp_index;
-    int               index;
-    int               row;
-    uint32_t          pc_line;
-    uint32_t          frame_line;
-    uint32_t          line;
-    uint32_t          toggle;
-    float             line_height;
-    float             text_x;
-    ImVec2            row_min;
-    char              number[16];
-    bool              right_clicked;
-    bool              open_menu;
-    bool              hover_pushed;
+    ImGuiTableFlags flags;
+    ImGuiStyle     *style;
+    uint32_t        bp_lines[MAX_BP_LINES];
+    dbg_bp          bp_list[MAX_BP_LINES];
+    int             bp_count;
+    int             bp_index;
+    int             index;
+    int             row;
+    int             end_row;
+    uint32_t        pc_line;
+    uint32_t        frame_line;
+    uint32_t        line;
+    uint32_t        toggle;
+    uint32_t        visible;
+    uint32_t        above;
+    float           line_height;
+    float           row_height;
+    float           bar_width;
+    float           text_x;
+    ImVec2          origin;
+    ImVec2          avail;
+    ImVec2          row_min;
+    char            number[16];
+    bool            right_clicked;
+    bool            open_menu;
+    bool            hover_pushed;
 
     toggle = 0;
     open_menu = false;
-    flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
-            ImGuiTableFlags_SizingFixedFit;
+    flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit;
+    style = igGetStyle();
+    line_height = igGetTextLineHeight();
+    row_height = line_height + style->CellPadding.y * 2;
+    origin = igGetCursorScreenPos();
+    avail = igGetContentRegionAvail();
+    visible = avail.y > row_height ? (uint32_t)(avail.y / row_height) : 1;
+    bar_width = view->src_line_count > visible ? style->ScrollbarSize : 0;
+
+    scroll_input(view, visible, row_height);
+    if (scroll_line && scroll_line <= view->src_line_count) {
+        above = (uint32_t)((float)visible * 0.3f);
+        view->src_top = scroll_line - 1 > above ? scroll_line - 1 - above : 0;
+    }
+    scroll_by(view, 0, visible);
+
     pc_line = view->have_last ? pc_line_in_file(app, view) : 0;
     frame_line = view->view_frame ? frame_line_in_file(app, view) : 0;
     bp_count = collect_bp_lines(app, view, bp_lines, bp_list);
-    if (!igBeginTable("source", 3, flags, v2(0, 0), 0))
+    if (!igBeginTable("source", 3, flags, v2(avail.x - bar_width, 0), 0))
         return 0;
-    line_height = igGetTextLineHeight();
     igTableSetupColumn("", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize,
                        line_height, 0);
     igTableSetupColumn("Line", ImGuiTableColumnFlags_WidthFixed, 0, 0);
     igTableSetupColumn("Text", ImGuiTableColumnFlags_WidthStretch, 0, 0);
 
-    clipper = ImGuiListClipper_ImGuiListClipper();
-    ImGuiListClipper_Begin(clipper, (int)view->src_line_count, -1.0f);
-    if (scroll_line && scroll_line <= view->src_line_count)
-        ImGuiListClipper_IncludeItemByIndex(clipper, (int)scroll_line - 1);
-    while (ImGuiListClipper_Step(clipper)) {
-        for (row = clipper->DisplayStart; row < clipper->DisplayEnd; row++) {
-            line = (uint32_t)row + 1;
-            bp_index = -1;
-            for (index = 0; index < bp_count; index++)
-                if (bp_lines[index] == line &&
-                    (bp_index < 0 || bp_rank(&bp_list[index], view->cpu) >
-                                         bp_rank(&bp_list[bp_index], view->cpu)))
-                    bp_index = index;
+    end_row = (int)view->src_top + (int)visible;
+    if (end_row > (int)view->src_line_count)
+        end_row = (int)view->src_line_count;
+    for (row = (int)view->src_top; row < end_row; row++) {
+        line = (uint32_t)row + 1;
+        bp_index = -1;
+        for (index = 0; index < bp_count; index++)
+            if (bp_lines[index] == line &&
+                (bp_index < 0 || bp_rank(&bp_list[index], view->cpu) >
+                                     bp_rank(&bp_list[bp_index], view->cpu)))
+                bp_index = index;
 
-            igTableNextRow(0, 0);
-            if (line == pc_line)
-                igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_PC_BG, -1);
-            else if (line == frame_line)
-                igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_FRAME_BG, -1);
-            else if (bp_index >= 0 && app_bp_stops(&bp_list[bp_index], view->cpu))
-                igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_BP_BG, -1);
+        igTableNextRow(0, 0);
+        if (line == pc_line)
+            igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_PC_BG, -1);
+        else if (line == frame_line)
+            igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_FRAME_BG, -1);
+        else if (bp_index >= 0 && app_bp_stops(&bp_list[bp_index], view->cpu))
+            igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_BP_BG, -1);
 
-            igTableSetColumnIndex(0);
-            igPushID_Int(row);
-            hover_pushed = app_row_hover_begin(app, line_selected(view, line));
-            igSelectable_Bool("##row", line_selected(view, line),
-                              ImGuiSelectableFlags_SpanAllColumns, v2(0, 0));
-            app_row_hover_end(hover_pushed);
-            row_min = igGetItemRectMin();
-            right_clicked = igIsItemClicked(ImGuiMouseButton_Right);
-            if (igIsItemClicked(ImGuiMouseButton_Left)) {
-                select_line(app, view, line, igGetIO_Nil()->KeyShift);
-                view->src_dragging = true;
-            } else if (view->src_dragging && line != view->src_sel_line &&
-                       igIsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
-                view->src_sel_line = line;
-            }
-            if (igIsItemHovered(0) && igIsMouseDoubleClicked_Nil(ImGuiMouseButton_Left))
-                toggle = line;
-            igPopID();
-            if (bp_index >= 0)
-                app_draw_bp_mark(row_min, line_height, &bp_list[bp_index], view->cpu);
-            if (line == pc_line)
-                app_draw_pc_arrow(row_min, line_height);
-            else if (line == frame_line)
-                app_draw_frame_arrow(row_min, line_height);
-            if (line == scroll_line)
-                igSetScrollHereY(0.3f);
+        igTableSetColumnIndex(0);
+        igPushID_Int(row);
+        hover_pushed = app_row_hover_begin(app, line_selected(view, line));
+        igSelectable_Bool("##row", line_selected(view, line),
+                          ImGuiSelectableFlags_SpanAllColumns, v2(0, 0));
+        app_row_hover_end(hover_pushed);
+        row_min = igGetItemRectMin();
+        right_clicked = igIsItemClicked(ImGuiMouseButton_Right);
+        if (igIsItemClicked(ImGuiMouseButton_Left)) {
+            select_line(app, view, line, igGetIO_Nil()->KeyShift);
+            view->src_dragging = true;
+        } else if (view->src_dragging && line != view->src_sel_line &&
+                   igIsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+            view->src_sel_line = line;
+        }
+        if (igIsItemHovered(0) && igIsMouseDoubleClicked_Nil(ImGuiMouseButton_Left))
+            toggle = line;
+        igPopID();
+        if (bp_index >= 0)
+            app_draw_bp_mark(row_min, line_height, &bp_list[bp_index], view->cpu);
+        if (line == pc_line)
+            app_draw_pc_arrow(row_min, line_height);
+        else if (line == frame_line)
+            app_draw_frame_arrow(row_min, line_height);
 
-            snprintf(number, sizeof number, "%u", line);
-            igTableSetColumnIndex(1);
-            text_col(COL_DIM, number);
-            igTableSetColumnIndex(2);
-            text_x = igGetCursorScreenPos().x;
-            syntax_c_draw(view->src_text + view->src_lines[row], view->src_in_comment[row]);
-            if (right_clicked) {
-                word_at(view->src_text + view->src_lines[row], igGetMousePos().x - text_x,
-                        view->src_word, sizeof view->src_word);
-                view->src_menu_line = line;
-                if (!line_selected(view, line))
-                    select_line(app, view, line, false);
-                open_menu = true;
-            }
+        snprintf(number, sizeof number, "%u", line);
+        igTableSetColumnIndex(1);
+        text_col(COL_DIM, number);
+        igTableSetColumnIndex(2);
+        text_x = igGetCursorScreenPos().x;
+        syntax_c_draw(view->src_text + view->src_lines[row], view->src_in_comment[row]);
+        if (right_clicked) {
+            word_at(view->src_text + view->src_lines[row], igGetMousePos().x - text_x,
+                    view->src_word, sizeof view->src_word);
+            view->src_menu_line = line;
+            if (!line_selected(view, line))
+                select_line(app, view, line, false);
+            open_menu = true;
         }
     }
-    ImGuiListClipper_End(clipper);
-    ImGuiListClipper_destroy(clipper);
     if (!igIsMouseDown_Nil(ImGuiMouseButton_Left))
         view->src_dragging = false;
     if (open_menu)
         igOpenPopup_Str("source_menu", 0);
     source_menu(app, view);
     igEndTable();
+    if (bar_width > 0)
+        scrollbar(view, v2(origin.x + avail.x - bar_width, origin.y), bar_width,
+                  (float)visible * row_height, visible);
     return toggle;
 }
 

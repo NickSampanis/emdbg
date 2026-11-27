@@ -171,7 +171,7 @@ dbg_status bp_temp_plant_space(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint8_t
     dbg->temp_bp.pub.enabled = true;
     dbg->temp_bp.pub.cpu = dbg->cpu;
     dbg->temp_bp.pub.space = space;
-    dbg->temp_bp.pub.eptp = eptp;
+    dbg->temp_bp.eptp = eptp;
     return bp_plant(dbg, &dbg->temp_bp);
 }
 ```

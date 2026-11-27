@@ -99,8 +99,7 @@ static bool space_matches(IN OUT dbg_ctx *dbg, IN const bp_entry *entry)
 {
     if (entry->pub.space != dbg_exec_space(dbg))
         return false;
-    return entry->pub.space != DBG_SPACE_GUEST || !entry->pub.eptp ||
-           space_eptp(dbg) == entry->pub.eptp;
+    return entry->pub.space != DBG_SPACE_GUEST || !entry->eptp || space_eptp(dbg) == entry->eptp;
 }
 
 static bp_entry *exec_bp_at(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint16_t cpu)
@@ -384,6 +383,29 @@ static bp_entry *dr_hit(IN OUT dbg_ctx *dbg)
     return hit;
 }
 
+static bool status_pending(IN dbg_status status)
+{
+    switch (status) {
+        case DBG_E_FAULT:
+        case DBG_E_NO_VMX_STATE:
+        case DBG_E_NO_VMCS_FIELDS:
+        case DBG_E_VMX_OFF:
+        case DBG_E_NO_VMCS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+const char *dbg_bp_pending(IN const dbg_bp *bp)
+{
+    if (!bp->enabled || bp->planted || !status_pending(bp->plant_status))
+        return NULL;
+    if (bp->plant_status == DBG_E_FAULT)
+        return "address not mapped";
+    return "guest not running";
+}
+
 static dbg_status bp_plant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
 {
     dbg_status status;
@@ -399,6 +421,8 @@ static dbg_status bp_plant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry)
         status = soft_plant(dbg, entry);
     else
         status = dr_plant(dbg, entry);
+    if (status != DBG_E_RUNNING)
+        entry->pub.plant_status = status;
     if (status != DBG_OK)
         return status;
 
@@ -445,7 +469,8 @@ void bp_plant_pending(IN OUT dbg_ctx *dbg)
         if (!entry->pub.enabled || entry->pub.planted)
             continue;
         status = bp_plant(dbg, entry);
-        if (status != DBG_OK && status != DBG_E_RUNNING && !entry->warned) {
+        if (status != DBG_OK && status != DBG_E_RUNNING && !status_pending(status) &&
+            !entry->warned) {
             entry->warned = true;
             dbg_out(dbg, DBG_OUT_ERROR, "breakpoint %u at %llx could not be set: %s\n",
                     entry->pub.id, (unsigned long long)entry->pub.addr, dbg_status_str(status));
@@ -466,8 +491,10 @@ void bp_forget_planted(IN OUT dbg_ctx *dbg)
 {
     int index;
 
-    for (index = 0; index < dbg->bp_count; index++)
+    for (index = 0; index < dbg->bp_count; index++) {
         dbg->bps[index].pub.planted = false;
+        dbg->bps[index].pub.plant_status = DBG_OK;
+    }
     dbg->temp_bp.pub.planted = false;
     dbg->soft_planted = 0;
     dbg->stop_landed = false;
@@ -568,7 +595,7 @@ dbg_status bp_temp_plant_space(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint8_t
     dbg->temp_bp.pub.enabled = true;
     dbg->temp_bp.pub.cpu = dbg->cpu;
     dbg->temp_bp.pub.space = space;
-    dbg->temp_bp.pub.eptp = eptp;
+    dbg->temp_bp.eptp = eptp;
     return bp_plant(dbg, &dbg->temp_bp);
 }
 
@@ -853,23 +880,15 @@ dbg_status dbg_bp_add_cpu(IN OUT dbg_ctx *dbg, IN uint8_t type, IN uint64_t addr
     bp_entry  *existing;
     bp_entry  *grown;
     bp_entry  *entry;
-    uint64_t   eptp;
     int        index;
     int        capacity;
     dbg_status status;
 
     status = DBG_OK;
-    eptp = 0;
     if (type > EM_BP_ACCESS || (cpu != EM_CPU_ALL && cpu >= dbg_cpu_count(dbg)))
         return DBG_E_BADARG;
-    if (dbg->space == DBG_SPACE_GUEST) {
-        if (type != EM_BP_EXEC)
-            return DBG_E_UNSUPPORTED;
-        status = guest_prepare(dbg);
-        if (status != DBG_OK)
-            return status;
-        eptp = space_eptp(dbg);
-    }
+    if (dbg->space == DBG_SPACE_GUEST && type != EM_BP_EXEC)
+        return DBG_E_UNSUPPORTED;
     if (type == EM_BP_EXEC)
         len = 1;
     else if ((len != 1 && len != 2 && len != 4 && len != 8) || (addr & (uint64_t)(len - 1)))
@@ -902,14 +921,14 @@ dbg_status dbg_bp_add_cpu(IN OUT dbg_ctx *dbg, IN uint8_t type, IN uint64_t addr
     entry->pub.enabled = true;
     entry->pub.cpu = cpu;
     entry->pub.space = dbg->space;
-    entry->pub.eptp = eptp;
     dbg->bp_count++;
     if (id)
         *id = entry->pub.id;
 
     if (dbg->link.open) {
         status = bp_plant(dbg, entry);
-        if (status == DBG_E_RUNNING)
+        if (status == DBG_E_RUNNING ||
+            (entry->pub.space == DBG_SPACE_GUEST && status_pending(status)))
             status = DBG_OK;
         if (status != DBG_OK) {
             memmove(&dbg->bps[index], &dbg->bps[index + 1],
@@ -950,7 +969,7 @@ dbg_status dbg_bp_enable(IN OUT dbg_ctx *dbg, IN uint32_t id, IN bool enable)
     entry->warned = false;
     if (dbg->link.open) {
         status = enable ? bp_plant(dbg, entry) : bp_unplant(dbg, entry);
-        if (enable && status == DBG_E_RUNNING)
+        if (enable && (status == DBG_E_RUNNING || status_pending(status)))
             status = DBG_OK;
     }
     return dbg_finish(dbg, status);

@@ -72,6 +72,7 @@ static void test_vmx(dbg_ctx *dbg)
     uint64_t   host_pc;
     uint32_t   done;
     int        index;
+    int        pass;
 
     CHECK(exec_shows(dbg, ".monitor vmx root", DBG_OK, NULL));
     CHECK(exec_shows(dbg, ".monitor vmx ept on", DBG_OK, NULL));
@@ -143,6 +144,27 @@ static void test_vmx(dbg_ctx *dbg)
     CHECK(dbg_pc(dbg) == 0x401080 && !vmx_in_guest(dbg));
     CHECK(exec_shows(dbg, "vr", DBG_OK, "rip=0000000000401106"));
     CHECK(exec_shows(dbg, "bc *", DBG_OK, NULL));
+
+    /* The host handler is nop; vmresume. Staying in the host, stepping vmresume runs the
+     * guest to its next vmcall exit at the host rip; following, it stops in the guest, and a
+     * guest step that exits stops at the host rip. */
+    for (pass = 0; pass < 2; pass++) {
+        dbg->force_soft_bp = pass == 1;
+        CHECK(exec_shows(dbg, ".vmstep", DBG_OK, "stay in their space"));
+        CHECK(exec_shows(dbg, "t", DBG_OK, "vmresume") && dbg_pc(dbg) == 0x401081);
+        CHECK(exec_shows(dbg, "t", DBG_OK, "VM exit 18 (VMCALL): back at the host rip"));
+        CHECK(dbg_pc(dbg) == 0x401080 && !vmx_in_guest(dbg));
+        CHECK(exec_shows(dbg, "vr", DBG_OK, "rip=0000000000401106"));
+        CHECK(exec_shows(dbg, ".vmstep follow", DBG_OK, "follow the cpu"));
+        CHECK(exec_shows(dbg, "t; t", DBG_OK, NULL));
+        CHECK(dbg_pc(dbg) == 0x401109 && vmx_in_guest(dbg));
+        CHECK(exec_shows(dbg, "t; t; t", DBG_OK, NULL) && dbg_pc(dbg) == 0x401106);
+        CHECK(exec_shows(dbg, "t", DBG_OK, "VM exit 18 (VMCALL) during the step: stopped at"));
+        CHECK(dbg_pc(dbg) == 0x401080 && !vmx_in_guest(dbg));
+        CHECK(exec_shows(dbg, ".vmstep stay", DBG_OK, NULL));
+        CHECK(exec_shows(dbg, ".vmstep bogus", DBG_E_BADARG, "expected stay or follow"));
+    }
+    dbg->force_soft_bp = false;
     CHECK(exec_shows(dbg, ".monitor vmx root", DBG_OK, NULL));
 
     for (index = 0; index < (int)(sizeof modes / sizeof modes[0]); index++) {
@@ -202,8 +224,8 @@ static void test_vmx_bps(dbg_ctx *dbg)
         dbg->force_soft_bp = pass == 1;
         CHECK(exec_shows(dbg, ".monitor vmx nonroot", DBG_OK, NULL));
         CHECK(exec_shows(dbg, "bp 401100", DBG_OK, NULL));
-        CHECK(exec_shows(dbg, "vbp 401109", DBG_OK, "guest (eptp 8005e)"));
-        CHECK(exec_shows(dbg, "bl", DBG_OK, "guest (eptp 8005e)"));
+        CHECK(exec_shows(dbg, "vbp 401109", DBG_OK, "] guest"));
+        CHECK(exec_shows(dbg, "bl", DBG_OK, "] guest"));
         if (pass == 1) {
             CHECK(phys_byte(dbg, 0xD1109) == 0xCC);
             CHECK(exec_shows(dbg, "vdb 401109 L1", DBG_OK, " eb "));
@@ -235,6 +257,35 @@ static void test_vmx_bps(dbg_ctx *dbg)
     }
     dbg->force_soft_bp = false;
     CHECK(exec_shows(dbg, ".monitor vmx root", DBG_OK, NULL));
+}
+
+/* A vbp at a gva the guest has not mapped yet (0x800000 is mapped only by the 32-bit guest
+ * page tables, to host phys 0xC0000) is kept as pending; be plants it once it is mapped. */
+static void test_vmx_pending_bp(dbg_ctx *dbg)
+{
+    const dbg_bp *bp;
+    char          command[32];
+
+    dbg->force_soft_bp = true;
+    CHECK(exec_shows(dbg, ".monitor vmx guest 4", DBG_OK, NULL));
+    CHECK(exec_shows(dbg, "vbp 800000", DBG_OK, "guest, pending: address not mapped"));
+    CHECK(exec_shows(dbg, "bl", DBG_OK, " p "));
+    bp = dbg_bp_get(dbg, 0);
+    CHECK(bp && !bp->planted && dbg_bp_pending(bp));
+    CHECK(phys_byte(dbg, 0xC0000) != 0xCC);
+
+    snprintf(command, sizeof command, "be %u", bp ? bp->id : 0);
+    CHECK(exec_shows(dbg, command, DBG_OK, "still pending: address not mapped"));
+    CHECK(exec_shows(dbg, ".monitor vmx guest 32", DBG_OK, NULL));
+    CHECK(exec_shows(dbg, command, DBG_OK, NULL));
+    bp = dbg_bp_get(dbg, 0);
+    CHECK(bp && bp->planted && !dbg_bp_pending(bp));
+    CHECK(phys_byte(dbg, 0xC0000) == 0xCC);
+
+    CHECK(exec_shows(dbg, "bc *", DBG_OK, NULL));
+    CHECK(phys_byte(dbg, 0xC0000) != 0xCC);
+    CHECK(exec_shows(dbg, ".monitor vmx guest 4", DBG_OK, NULL));
+    dbg->force_soft_bp = false;
 }
 
 static void put_le(uint8_t *out, size_t *len, uint64_t value, uint32_t size)
@@ -631,6 +682,7 @@ int main(int argc, char **argv)
     if (dbg_target(dbg) && (dbg_target(dbg)->regblocks & EM_RB_BIT(EM_RB_X86_VMX))) {
         test_vmx(dbg);
         test_vmx_bps(dbg);
+        test_vmx_pending_bp(dbg);
     }
     else
         printf("no VMX state reported: start emstub_fake_target --vmx to test guest memory\n");

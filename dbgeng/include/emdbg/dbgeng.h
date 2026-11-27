@@ -178,18 +178,20 @@ dbg_status  dbg_step_to_call(IN OUT dbg_ctx *dbg);
 dbg_status  dbg_step_to_branch(IN OUT dbg_ctx *dbg);
 void        dbg_set_source_step(IN OUT dbg_ctx *dbg, IN bool on);
 bool        dbg_get_source_step(IN const dbg_ctx *dbg);
+void        dbg_set_vm_follow(IN OUT dbg_ctx *dbg, IN bool on);
+bool        dbg_get_vm_follow(IN const dbg_ctx *dbg);
 
 typedef struct dbg_bp {
-    uint32_t id;
-    uint64_t addr;
-    uint8_t  type;
-    uint8_t  len;
-    bool     enabled;
-    bool     planted;
-    uint16_t cpu;
-    uint32_t hits;
-    uint8_t  space;     /* dbg_space: host, or the current guest (vbp) */
-    uint64_t eptp;      /* guest breakpoints: the VM it stops in, 0 = any */
+    uint32_t   id;
+    uint64_t   addr;
+    uint8_t    type;
+    uint8_t    len;
+    bool       enabled;
+    bool       planted;
+    uint16_t   cpu;
+    uint32_t   hits;
+    uint8_t    space;         /* dbg_space: host, or the current guest (vbp) */
+    dbg_status plant_status;
 } dbg_bp;
 
 dbg_status    dbg_bp_add_cpu(IN OUT dbg_ctx *dbg, IN uint8_t type, IN uint64_t addr,
@@ -202,6 +204,7 @@ int           dbg_bp_count(IN const dbg_ctx *dbg);
 const dbg_bp *dbg_bp_get(IN const dbg_ctx *dbg, IN int index);
 const dbg_bp *dbg_bp_find(IN const dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type);
 const char   *dbg_bp_where(IN const dbg_ctx *dbg, IN uint32_t id);
+const char   *dbg_bp_pending(IN const dbg_bp *bp);
 
 dbg_status  dbg_translate(IN OUT dbg_ctx *dbg, IN uint64_t va, OUT uint64_t *pa,
                           OPT_OUT uint32_t *flags);

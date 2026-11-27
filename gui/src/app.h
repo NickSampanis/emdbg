@@ -130,7 +130,11 @@ typedef struct cpu_view {
     uint32_t    *src_lines;        /* offset of each line in src_text */
     bool        *src_in_comment;   /* each line starts inside a block comment */
     uint32_t     src_line_count;
-    uint32_t     src_sel_line;     /* 1-based, 0 = none */
+    uint32_t     src_top;          /* 0-based first line drawn: the pane scrolls by line, as
+                                    * ImGui's float positions cannot reach the end of huge files */
+    float        src_wheel;        /* wheel turns not yet worth a whole line */
+    float        src_grab_offset;  /* mouse y inside the scrollbar grab when the drag began */
+    uint32_t     src_sel_line;    /* 1-based, 0 = none */
     uint32_t     src_sel_anchor;   /* other end of a selected range (Shift+click / drag) */
     bool         src_dragging;
     char         src_word[128];    /* identifier under the mouse at the last right-click */

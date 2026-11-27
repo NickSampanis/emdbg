@@ -6,6 +6,7 @@ imgui.ini
 *.pdb
 __pycache__/
 /dbgeng/old/
+/dbgeng/doc/vmx.md
 
 # local tool and editor state
 /.claude/

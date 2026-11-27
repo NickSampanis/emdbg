@@ -385,6 +385,41 @@ static dbg_status cmd_source_mode(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN
     return DBG_OK;
 }
 
+static dbg_status cmd_vm_step_mode(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    const char *word;
+    size_t      len;
+    dbg_status  status;
+
+    (void)arg;
+    cmd_skip_ws(args);
+    word = args->cursor;
+    len = 0;
+    while (isalpha((unsigned char)word[len]))
+        len++;
+    if (len) {
+        if (len == 6 && !strncmp(word, "follow", len))
+            dbg_set_vm_follow(dbg, true);
+        else if (len == 4 && !strncmp(word, "stay", len))
+            dbg_set_vm_follow(dbg, false);
+        else
+            return cmd_fail(args, word, "expected stay or follow");
+        args->cursor += len;
+    }
+    status = arg_end(args);
+    if (status != DBG_OK)
+        return status;
+    if (dbg_get_vm_follow(dbg))
+        dbg_out(dbg, DBG_OUT_NORMAL,
+                "steps follow the cpu: vmlaunch / vmresume step into the guest, a guest step "
+                "that exits stops at the host rip\n");
+    else
+        dbg_out(dbg, DBG_OUT_NORMAL,
+                "steps stay in their space: vmlaunch / vmresume run to the VM exit at the host "
+                "rip, a guest step that exits runs to the guest's next instruction\n");
+    return DBG_OK;
+}
+
 static void print_source_link(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN bool first)
 {
     dbg_source source;
@@ -547,12 +582,17 @@ static void cpu_note(IN uint16_t cpu, OUT char *buf, IN size_t cap)
 
 static void space_note(IN const dbg_bp *bp, OUT char *buf, IN size_t cap)
 {
-    if (bp->space != DBG_SPACE_GUEST)
-        buf[0] = '\0';
-    else if (bp->eptp)
-        snprintf(buf, cap, " guest (eptp %llx)", (unsigned long long)bp->eptp);
-    else
+    const char *pending;
+
+    pending = dbg_bp_pending(bp);
+    if (bp->space == DBG_SPACE_GUEST && pending)
+        snprintf(buf, cap, " guest, pending: %s", pending);
+    else if (bp->space == DBG_SPACE_GUEST)
         snprintf(buf, cap, " guest");
+    else if (pending)
+        snprintf(buf, cap, " pending: %s", pending);
+    else
+        buf[0] = '\0';
 }
 
 static void print_bp_added(IN dbg_ctx *dbg, IN uint32_t id)
@@ -699,6 +739,7 @@ static dbg_status cmd_bl(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t ar
     char          addr_text[24];
     char          note[80];
     char          site[160];
+    char          state;
     size_t        len;
     dbg_status    status;
     int           index;
@@ -715,10 +756,11 @@ static dbg_status cmd_bl(IN dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t ar
         space_note(bp, note, sizeof note);
         len = strlen(note);
         cpu_note(bp->cpu, note + len, sizeof note - len);
-        if (bp->space == DBG_SPACE_GUEST || !dbg_sym_format(dbg, bp->addr, site, sizeof site))
+        if (!dbg_sym_format(dbg, bp->addr, site, sizeof site))
             site[0] = '\0';
+        state = !bp->enabled ? 'd' : dbg_bp_pending(bp) ? 'p' : 'e';
         dbg_out(dbg, DBG_OUT_NORMAL, " %3u %c %s  %-6s %u  hits %-5u [%s]%s%s%s\n", bp->id,
-                bp->enabled ? 'e' : 'd', addr_text, bp_type_name(bp->type), bp->len, bp->hits,
+                state, addr_text, bp_type_name(bp->type), bp->len, bp->hits,
                 dbg_bp_where(dbg, bp->id), note, site[0] ? "  " : "", site);
     }
     return DBG_OK;
@@ -732,6 +774,17 @@ static int bp_exists(IN const dbg_ctx *dbg, IN uint32_t id)
         if (dbg_bp_get(dbg, index)->id == id)
             return 1;
     return 0;
+}
+
+static void print_still_pending(IN dbg_ctx *dbg, IN uint32_t id)
+{
+    const dbg_bp *bp;
+    const char   *pending;
+
+    bp = bp_with_id(dbg, id);
+    pending = bp ? dbg_bp_pending(bp) : NULL;
+    if (pending)
+        dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u still pending: %s\n", id, pending);
 }
 
 static dbg_status cmd_bc(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
@@ -759,6 +812,8 @@ static dbg_status cmd_bc(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_
                 status = dbg_bp_enable(dbg, dbg_bp_get(dbg, index)->id, arg == 2);
                 if (status != DBG_OK)
                     last = status;
+                else if (arg == 2)
+                    print_still_pending(dbg, dbg_bp_get(dbg, index)->id);
             }
         }
         return last;
@@ -786,6 +841,8 @@ static dbg_status cmd_bc(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_
         if (status != DBG_OK) {
             dbg_out(dbg, DBG_OUT_ERROR, "breakpoint %lu: %s\n", number, dbg_status_str(status));
             last = status;
+        } else if (arg == 2) {
+            print_still_pending(dbg, (uint32_t)number);
         }
     }
     return last;
@@ -1248,7 +1305,7 @@ static dbg_status cmd_edit(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintpt
         values++;
     }
     status = dbg_write_mem(dbg, ARG_SPACE(arg), addr, buf, values * width, &done);
-    if (status != DBG_OK)
+    if (status != DBG_OK && done)
         dbg_out(dbg, DBG_OUT_ERROR, "wrote %u of %u bytes\n", done, values * width);
     return status;
 }
@@ -2653,6 +2710,9 @@ static const cmd_def commands[] = {
       "l+t",                        "t, p, F10 and F11 step by source line" },
     { "l-t",         cmd_source_mode, 0,                      0,
       "l-t",                        "t, p, F10 and F11 step by instruction" },
+    { ".vmstep",     cmd_vm_step_mode, 0,                     0,
+      ".vmstep [stay|follow]",      "steps across VM entry / exit stay in the host or guest, "
+                                    "or follow the cpu" },
     { "u",           cmd_unasm,      0,                       CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_EXEC_NOARG,
       "u [addr] [L count]",         "disassemble" },
     { "ub",          cmd_unasm_back, 0,                       CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_EXEC_NOARG,
@@ -2751,7 +2811,7 @@ static const cmd_def commands[] = {
                                          "type; -r expands nested structs" },
     { "x",           cmd_x,          0,                       0,
       "x [module!]pattern",         "list symbols matching * and ? (any case)" },
-    { "find",        cmd_find_module, 0,                      CMD_TARGET,
+    { "find",        cmd_find_module, 0,                      CMD_TARGET | CMD_VM | CMD_EXEC_CTX,
       "find <addr> [<ext> [L<len>] [dir]]", "find the image holding addr (from images folder), or "
                                             "search files for its bytes" },
     { "snapsave",    cmd_save,       0,                       CMD_STOPPED,
@@ -2786,7 +2846,9 @@ static dbg_status cmd_help(IN dbg_ctx *dbg, IN cmd_args *args, IN uintptr_t arg)
             "  symbols as function, module!function or module.\n"
             "Guest (VMX): prefix v for the current guest's virtual addresses and registers\n"
             "  (vdb, veb, vu, vub, v?, vr, vk, vbp, !vpte) and !v for its physical addresses\n"
-            "  (!vdb, !veb). Stopped in the guest, k and u without an address show the guest.\n"
+            "  (!vdb, !veb). Stopped in the guest, k and find show the guest, u and ub do\n"
+            "  too without an address, and a command given an address the host cannot\n"
+            "  access runs again as its v form.\n"
             "Ranges: <addr> L<count> or <start> <end>. ';' separates commands; an empty line\n"
             "  repeats the last step or dump.\n");
     return DBG_OK;
@@ -2915,7 +2977,9 @@ static dbg_status exec_command(IN OUT dbg_ctx *dbg, IN const char *line, IN cons
     cmd_args       args;
     size_t         len;
     size_t         index;
+    const char    *args_start;
     bool           guest;
+    bool           host_try;
     dbg_status     status;
 
     args.line = line;
@@ -2990,6 +3054,9 @@ static dbg_status exec_command(IN OUT dbg_ctx *dbg, IN const char *line, IN cons
     if (!guest && !cpus && (def->flags & (CMD_EXEC_CTX | CMD_EXEC_NOARG)) && vmx_non_root(dbg) &&
         ((def->flags & CMD_EXEC_CTX) || cmd_at_end(&args)))
         guest = true;
+    host_try = !guest && !cpus && (def->flags & CMD_VM) && !cmd_at_end(&args) &&
+               vmx_non_root(dbg);
+    args_start = args.cursor;
     if (guest && !cpus) {
         status = guest_prepare(dbg);
         if (status != DBG_OK) {
@@ -3001,6 +3068,13 @@ static dbg_status exec_command(IN OUT dbg_ctx *dbg, IN const char *line, IN cons
         status = run_on_cpus(dbg, &args, def, guest);
     else
         status = run_def(dbg, &args, def, guest);
+    if (status == DBG_E_FAULT && host_try && !args.err[0] && guest_prepare(dbg) == DBG_OK) {
+        dbg_out(dbg, DBG_OUT_NORMAL, "%s: not accessible in the host, using the guest (%s%s)\n",
+                shown, shown[0] == '!' ? "!v" : "v", shown[0] == '!' ? shown + 1 : shown);
+        args.cursor = args_start;
+        guest = true;
+        status = run_def(dbg, &args, def, guest);
+    }
     if (status != DBG_OK && !args.reported) {
         if (args.err[0])
             report(dbg, &args);

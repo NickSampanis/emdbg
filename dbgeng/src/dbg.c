@@ -1156,21 +1156,40 @@ const char *dbg_vmx_exit_name(IN uint32_t exit_reason)
 
 static void vm_step_arm(IN OUT dbg_ctx *dbg)
 {
-    dbg_insn insn;
-    uint8_t  code[15];
-    uint32_t read_len;
-    uint64_t pc;
+    em_x86_vmx vmx;
+    dbg_insn   insn;
+    uint8_t    code[15];
+    uint32_t   read_len;
+    uint64_t   pc;
+    bool       in_guest;
 
     memset(&dbg->vm_step, 0, sizeof dbg->vm_step);
-    if (!vmx_non_root(dbg))
+    if (!(dbg->target.regblocks & EM_RB_BIT(EM_RB_X86_VMX)))
         return;
+    in_guest = vmx_non_root(dbg);
     pc = dbg_pc(dbg);
+    read_len = 0;
+    code_read(dbg, pc, code, sizeof code, &read_len);
+    if (!in_guest) {
+        if (dbg->vm_follow || read_len < 3 || code[0] != 0x0F || code[1] != 0x01 ||
+            (code[2] != 0xC2 && code[2] != 0xC3))
+            return;
+        if (vmx_state_raw(dbg, &vmx) != DBG_OK || !(vmx.valid & EM_VMX_V_HOST) ||
+            !(vmx.flags & EM_VMX_F_VMCS))
+            return;
+        dbg->vm_step.active = true;
+        dbg->vm_step.entry = true;
+        dbg->vm_step.cpu = dbg->cpu;
+        dbg->vm_step.start_pc = pc;
+        dbg->vm_step.next_pc = pc + 3;
+        dbg->vm_step.host_rip = vmx.host_rip;
+        return;
+    }
     dbg->vm_step.active = true;
+    dbg->vm_step.follow = dbg->vm_follow;
     dbg->vm_step.cpu = dbg->cpu;
     dbg->vm_step.start_pc = pc;
     dbg->vm_step.eptp = dbg->guest.use_ept ? dbg->guest.ept.eptp : 0;
-    read_len = 0;
-    code_read(dbg, pc, code, sizeof code, &read_len);
     if (read_len && disasm_decode(dbg->mode, pc, code, read_len, &insn, NULL) &&
         insn.flow == DBG_FLOW_NONE) {
         dbg->vm_step.next_known = true;
@@ -1190,8 +1209,63 @@ static void vm_step_note(IN dbg_ctx *dbg, IN const char *what)
         dbg_out(dbg, DBG_OUT_NORMAL, "VM exit during the step: %s\n", what);
 }
 
+/* A step of vmlaunch / vmresume in the host, staying in the host. When its stop comes in
+ * the guest, the VM entry happened: run the guest until the VM exit brings the cpu back
+ * to the VMCS's host rip. A stop in the host is the entry failing. */
+static bool vm_entry_on_stop(IN OUT dbg_ctx *dbg)
+{
+    vm_step   *step;
+    em_x86_vmx vmx;
+    bool       in_guest;
+    dbg_status status;
+
+    step = &dbg->vm_step;
+    in_guest = vmx_non_root(dbg);
+    if (!step->waiting) {
+        step->active = false;
+        if (dbg->last_stop.reason != EM_STOP_STEP || dbg->last_stop.cpu != step->cpu)
+            return false;
+        if (!in_guest) {
+            if (dbg_pc(dbg) == step->next_pc)
+                dbg_out(dbg, DBG_OUT_NORMAL, "VM entry failed: the cpu stayed in the host\n");
+            return false;
+        }
+        if (bp_report_landed(dbg)) {
+            dbg_out(dbg, DBG_OUT_NORMAL, "VM entry: stopped at a breakpoint in the guest\n");
+            return false;
+        }
+        status = bp_temp_plant_space(dbg, step->host_rip, DBG_SPACE_HOST, 0);
+        if (status == DBG_OK)
+            status = resume_raw(dbg);
+        if (status != DBG_OK) {
+            bp_step_out_abort(dbg);
+            dbg_out(dbg, DBG_OUT_NORMAL, "VM entry: stopped in the guest\n");
+            return false;
+        }
+        step->active = true;
+        step->waiting = true;
+        return true;
+    }
+
+    step->active = false;
+    step->waiting = false;
+    if (dbg->temp_hit && !in_guest && dbg->last_stop.cpu == step->cpu &&
+        dbg_pc(dbg) == step->host_rip) {
+        if (vmx_state_raw(dbg, &vmx) == DBG_OK && (vmx.valid & EM_VMX_V_EXIT))
+            dbg_out(dbg, DBG_OUT_NORMAL, "VM exit %u (%s): back at the host rip\n",
+                    vmx.exit_reason, dbg_vmx_exit_name(vmx.exit_reason));
+        else
+            dbg_out(dbg, DBG_OUT_NORMAL, "VM exit: back at the host rip\n");
+        return false;
+    }
+    bp_step_out_abort(dbg);
+    dbg_out(dbg, DBG_OUT_NORMAL, "stopped before the VM exit\n");
+    return false;
+}
+
 /* A step started in the guest. When its stop comes in root, the step caused a VM exit:
- * run the hypervisor until the guest reaches its next instruction. */
+ * unless the step follows the cpu, run the hypervisor until the guest reaches its next
+ * instruction. */
 static bool vm_step_on_stop(IN OUT dbg_ctx *dbg)
 {
     vm_step   *step;
@@ -1201,6 +1275,8 @@ static bool vm_step_on_stop(IN OUT dbg_ctx *dbg)
     dbg_status status;
 
     step = &dbg->vm_step;
+    if (step->entry)
+        return vm_entry_on_stop(dbg);
     in_guest = vmx_non_root(dbg);
     if (!step->waiting) {
         if (dbg->last_stop.reason != EM_STOP_STEP || dbg->last_stop.cpu != step->cpu ||
@@ -1214,6 +1290,11 @@ static bool vm_step_on_stop(IN OUT dbg_ctx *dbg)
         }
         if (bp_report_landed(dbg)) {
             vm_step_note(dbg, "stopped at a breakpoint in the hypervisor");
+            step->active = false;
+            return false;
+        }
+        if (step->follow) {
+            vm_step_note(dbg, "stopped at the host rip");
             step->active = false;
             return false;
         }

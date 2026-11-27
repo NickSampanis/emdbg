@@ -1057,8 +1057,6 @@ static int module_index_at(IN const dbg_ctx *dbg, IN uint64_t addr)
     int high;
     int middle;
 
-    if (dbg->space == DBG_SPACE_GUEST)
-        return -1;
     low = 0;
     high = dbg->module_count;
     while (low < high) {
@@ -1274,9 +1272,7 @@ bool dbg_sym_addr(IN const dbg_ctx *dbg, IN const char *name, IN size_t len, OUT
     int               found;
     int               current;
 
-    if (dbg->space == DBG_SPACE_GUEST)
-        return false;
-    bang = memchr(name, '!', len);
+    bang =memchr(name, '!', len);
     module_len = bang ? (size_t)(bang - name) : len;
     current = module_index_at(dbg, dbg_pc(dbg));
     found = -1;
