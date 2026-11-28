@@ -536,7 +536,7 @@ static void symbol_tests(dbg_ctx *dbg)
     EXPECT("x",                     DBG_E_BADARG, "expected a pattern");
     EXPECT("load exec_test_old.ids 0", DBG_E_BADARG, "not an .ids, .pdb or ELF file");
     EXPECT("load nosuch.ids 0",      DBG_E_BADARG, "symbol file not found");
-    EXPECT("load exec_test_sym.ids", DBG_E_BADARG, "expected a base address");
+    EXPECT("load exec_test_sym.ids", DBG_E_BADARG, "no image of that name found yet");
     EXPECT(".sympath \"a;b\"; .sympath", DBG_OK, "symbol path: a;b");
     EXPECT(".srcpath \"\"",         DBG_OK, "source path: \n");
     if (dbg_module_count(dbg) != 1) {

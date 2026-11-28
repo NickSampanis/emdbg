@@ -428,6 +428,13 @@ typedef struct sym_builder {
 #define BP_RET_FRAMES         128
 #define BP_RET_POP_MAX        0x200u
 
+#define FOUND_IMAGE_SLOTS     64
+
+typedef struct found_image {
+    char     name[128];
+    uint64_t addr;
+} found_image;
+
 typedef struct bp_ret_frame {
     uint32_t bp_id;
     uint32_t call;
@@ -572,6 +579,9 @@ struct dbg_ctx {
     char         *sym_path;
     char         *src_path;
     char         *exe_path;
+    found_image   found_images[FOUND_IMAGE_SLOTS];
+    int           found_image_count;
+    int           found_image_next;
 
     const char   *repeat;
     char          repeat_name[24];
@@ -680,6 +690,18 @@ void       sym_free_all(IN OUT dbg_ctx *dbg);
 bool       paging_enabled(IN const dbg_ctx *dbg);
 
 uint8_t   *sym_read_file(IN const char *path, OUT size_t *size);
+
+typedef enum sym_file_kind {
+    SYM_FILE_NONE,
+    SYM_FILE_PDB,
+    SYM_FILE_ELF,
+    SYM_FILE_IDS,
+} sym_file_kind;
+
+sym_file_kind sym_file_kind_of(IN const char *path);
+char         *sym_find_file(IN const dbg_ctx *dbg, IN const char *file);
+bool          sym_paths_equal(IN const char *left, IN const char *right);
+char         *sym_locate_any(IN const dbg_ctx *dbg, IN const char *name);
 
 dbg_status ids_parse_v2(IN dbg_ctx *dbg, IN OUT sym_module *module, IN const uint8_t *data,
                         IN size_t size);

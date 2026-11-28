@@ -710,7 +710,7 @@ void pane_source(app_state *app, cpu_view *view)
         if (dbg_module_count(app->dbg))
             igTextDisabled("No source line for %016" PRIx64 ".", view->selected);
         else
-            igTextDisabled("No symbols. Load them with load <file> <base | start end>.");
+            igTextDisabled("No symbols. Load them with load <file> [base | start end], or find <addr> then load <name>.");
     } else if (!view->src_found) {
         igTextWrapped("Source file not found: %s", view->src_file);
         if (igButton("Set source folders...", v2(0, 0)))

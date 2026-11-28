@@ -725,6 +725,133 @@ static void find_linked_elf(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN OUT dbg_im
         walk_dirs(dbg, dbg_get_exe_path(dbg), dir_text, match_linked_file, &search);
 }
 
+static bool names_match(IN const char *left, IN const char *right)
+{
+    while (*left && tolower((unsigned char)*left) == tolower((unsigned char)*right)) {
+        left++;
+        right++;
+    }
+    return *left == '\0' && *right == '\0';
+}
+
+static void take_file(IN const char *path, IN sym_file_kind kind, IN OUT char *out)
+{
+    if (out[0] || !path[0] || sym_file_kind_of(path) != kind)
+        return;
+    snprintf(out, DBG_FIND_PATH, "%s", path);
+}
+
+static void take_located(IN const dbg_ctx *dbg, IN const char *name, IN sym_file_kind kind,
+                         IN OUT char *out)
+{
+    char *found;
+
+    if (out[0] || !name[0])
+        return;
+    found = sym_locate_any(dbg, name);
+    if (!found)
+        return;
+    take_file(found, kind, out);
+    free(found);
+}
+
+static void take_named(IN const dbg_ctx *dbg, IN const char *name, IN const char *extension,
+                       IN sym_file_kind kind, IN OUT char *out)
+{
+    char file[DBG_FIND_PATH];
+
+    if (out[0] || !name[0])
+        return;
+    if (snprintf(file, sizeof file, "%s%s", name, extension) < (int)sizeof file)
+        take_located(dbg, file, kind, out);
+}
+
+static void take_sibling(IN const char *path, IN const char *extension, IN sym_file_kind kind,
+                         IN OUT char *out)
+{
+    char        sibling[DBG_FIND_PATH];
+    const char *start;
+    const char *cursor;
+    const char *dot;
+    size_t      stem_len;
+
+    if (out[0] || !path[0])
+        return;
+    start = path;
+    for (cursor = path; *cursor; cursor++)
+        if (*cursor == '/' || *cursor == '\\' || *cursor == ':')
+            start = cursor + 1;
+    dot = strrchr(start, '.');
+    stem_len = dot && dot != start ? (size_t)(dot - path) : strlen(path);
+    if (snprintf(sibling, sizeof sibling, "%.*s%s", (int)stem_len, path, extension) <
+        (int)sizeof sibling)
+        take_file(sibling, kind, out);
+}
+
+static void find_symbol_files(IN const dbg_ctx *dbg, IN OUT dbg_image *image)
+{
+    if (image->ids_match)
+        snprintf(image->ids_file, sizeof image->ids_file, "%s", image->file);
+    take_located(dbg, image->debug_path, SYM_FILE_PDB, image->pdb_file);
+    take_named(dbg, image->name, ".pdb", SYM_FILE_PDB, image->pdb_file);
+    take_sibling(image->debug_path, ".debug", SYM_FILE_ELF, image->dwarf_file);
+    take_file(image->debug_path, SYM_FILE_ELF, image->dwarf_file);
+    if (!image->ids_match) {
+        take_sibling(image->file, ".debug", SYM_FILE_ELF, image->dwarf_file);
+        take_file(image->file, SYM_FILE_ELF, image->dwarf_file);
+    }
+    take_named(dbg, image->name, ".debug", SYM_FILE_ELF, image->dwarf_file);
+    take_named(dbg, image->name, ".elf", SYM_FILE_ELF, image->dwarf_file);
+}
+
+const char *dbg_image_symbol_file(IN const dbg_image *image)
+{
+    if (image->pdb_file[0])
+        return image->pdb_file;
+    if (image->dwarf_file[0])
+        return image->dwarf_file;
+    if (image->ids_file[0])
+        return image->ids_file;
+    return NULL;
+}
+
+static void choose_load_name(IN const dbg_ctx *dbg, IN OUT dbg_image *image)
+{
+    const char *chosen;
+    char       *by_name;
+
+    snprintf(image->load_name, sizeof image->load_name, "%s", image->name);
+    chosen = dbg_image_symbol_file(image);
+    if (!chosen)
+        return;
+    by_name = sym_find_file(dbg, image->name);
+    if (!by_name || !sym_paths_equal(by_name, chosen))
+        snprintf(image->load_name, sizeof image->load_name, "%s", chosen);
+    free(by_name);
+}
+
+static void remember_image(IN OUT dbg_ctx *dbg, IN const dbg_image *image)
+{
+    int index;
+    int slot;
+
+    for (index = 0; index < dbg->found_image_count; index++) {
+        if (names_match(dbg->found_images[index].name, image->name)) {
+            dbg->found_images[index].addr = image->base;
+            return;
+        }
+    }
+    if (dbg->found_image_count < FOUND_IMAGE_SLOTS) {
+        slot = dbg->found_image_count++;
+    } else {
+        slot = dbg->found_image_next;
+        dbg->found_image_next = (dbg->found_image_next + 1) % FOUND_IMAGE_SLOTS;
+    }
+    snprintf(dbg->found_images[slot].name, sizeof dbg->found_images[slot].name, "%s",
+             image->name);
+    dbg->found_images[slot].addr = image->base;
+}
+
 dbg_status dbg_find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_image *image)
 {
     dbg_status status;
@@ -732,6 +859,64 @@ dbg_status dbg_find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_image *
     status = walk_image(dbg, addr, true, image);
     if (status == DBG_OK && (image->format == DBG_IMAGE_NONE || !image->contains))
         find_linked_elf(dbg, addr, image);
+    if (status == DBG_OK && image->format != DBG_IMAGE_NONE && image->contains &&
+        image->name[0]) {
+        find_symbol_files(dbg, image);
+        choose_load_name(dbg, image);
+        remember_image(dbg, image);
+    }
+    return status;
+}
+
+dbg_status dbg_sym_load_found(IN OUT dbg_ctx *dbg, IN const char *file)
+{
+    dbg_image  *image;
+    const char *chosen;
+    char        name[128];
+    uint64_t    addr;
+    int         index;
+    bool        found;
+    dbg_status  status;
+
+    found = false;
+    addr = 0;
+    module_name_from(file, name, sizeof name);
+    for (index = 0; index < dbg->found_image_count && !found; index++) {
+        if (names_match(dbg->found_images[index].name, name)) {
+            addr = dbg->found_images[index].addr;
+            found = true;
+        }
+    }
+    if (!found) {
+        dbg_out(dbg, DBG_OUT_ERROR,
+                "%s: no image of that name found yet; run find on an address inside it, or "
+                "give load a base address\n", name);
+        return DBG_E_BADARG;
+    }
+    if (!dbg_cpu_stopped(dbg, dbg->cpu))
+        return dbg->state == DBG_STATE_DISCONNECTED ? DBG_E_DISCONNECTED : DBG_E_RUNNING;
+    image = malloc(sizeof *image);
+    if (!image)
+        return DBG_E_NOMEM;
+    status = dbg_find_image(dbg, addr, image);
+    if (status == DBG_OK && (image->format == DBG_IMAGE_NONE || !image->contains ||
+                             !names_match(image->name, name))) {
+        dbg_out(dbg, DBG_OUT_ERROR, "%s: no longer at %llx; run find on an address inside it\n",
+                name, (unsigned long long)addr);
+        status = DBG_E_BADARG;
+    }
+    if (status == DBG_OK) {
+        chosen = strcmp(name, file) ? file : dbg_image_symbol_file(image);
+        if (chosen) {
+            status = dbg_sym_load(dbg, chosen, image->bias);
+        } else {
+            dbg_out(dbg, DBG_OUT_ERROR,
+                    "%s: no .pdb, DWARF (.debug/.elf) or .ids file found for the image at %llx\n",
+                    name, (unsigned long long)image->base);
+            status = DBG_E_BADARG;
+        }
+    }
+    free(image);
     return status;
 }
 

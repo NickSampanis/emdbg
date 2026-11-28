@@ -193,6 +193,46 @@ static char *find_symbol_file(IN const dbg_ctx *dbg, IN const char *file)
     return found;
 }
 
+char *sym_find_file(IN const dbg_ctx *dbg, IN const char *file)
+{
+    return find_symbol_file(dbg, file);
+}
+
+bool sym_paths_equal(IN const char *left, IN const char *right)
+{
+    return paths_equal(left, right);
+}
+
+char *sym_locate_any(IN const dbg_ctx *dbg, IN const char *name)
+{
+    char *found;
+
+    found = locate(dbg->sym_path, name);
+    if (!found)
+        found = search_dirs(dbg->exe_path, name);
+    return found;
+}
+
+sym_file_kind sym_file_kind_of(IN const char *path)
+{
+    FILE   *file;
+    uint8_t header[sizeof PDB_MAGIC];
+    size_t  size;
+
+    file = fopen(path, "rb");
+    if (!file)
+        return SYM_FILE_NONE;
+    size = fread(header, 1, sizeof header, file);
+    fclose(file);
+    if (size >= sizeof PDB_MAGIC - 1 && !memcmp(header, PDB_MAGIC, sizeof PDB_MAGIC - 1))
+        return SYM_FILE_PDB;
+    if (size >= 4 && !memcmp(header, IDS_MAGIC, 4))
+        return SYM_FILE_IDS;
+    if (elf_is_elf(header, size))
+        return SYM_FILE_ELF;
+    return SYM_FILE_NONE;
+}
+
 uint8_t *sym_read_file(IN const char *path, OUT size_t *size)
 {
     FILE    *file;

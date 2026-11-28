@@ -1294,8 +1294,13 @@ int main(int argc, char **argv)
     CHECK(write_saver_ids("smoke_stale.ids", fingerprint ^ 1));
     CHECK(dbg_exec(dbg, ".sympath .") == DBG_OK);
     CHECK(dbg_find_image(dbg, 0x401060, &image) == DBG_OK && image.ids_match &&
-          strstr(image.file, "smoke_found.ids") != NULL);
+          strstr(image.file, "smoke_found.ids") != NULL &&
+          strstr(image.ids_file, "smoke_found.ids") != NULL &&
+          dbg_image_symbol_file(&image) == image.ids_file);
     CHECK(dbg_exec(dbg, "find 401060") == DBG_OK);
+    CHECK(dbg_exec(dbg, "load smoke_found") == DBG_OK);
+    CHECK(dbg_exec(dbg, "unload smoke_found") == DBG_OK);
+    CHECK(dbg_exec(dbg, "load smoke_nosuch") == DBG_E_BADARG);
     CHECK(dbg_exec(dbg, "load smoke_stale.ids 400000") == DBG_OK);
     CHECK(dbg_exec(dbg, "unload smoke_found") == DBG_OK);
     CHECK(dbg_exec(dbg, "unload smoke_stale") != DBG_OK);

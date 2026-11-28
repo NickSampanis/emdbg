@@ -1970,7 +1970,7 @@ static dbg_status cmd_load_syms(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN u
     if (!path[0])
         return cmd_fail(args, path_at, "expected a symbol file");
     if (cmd_at_end(args))
-        return cmd_fail(args, NULL, "expected a base address or a range to scan");
+        return dbg_sym_load_found(dbg, path);
     /* parse the base address(can be an expression) */
     status = expr_eval(dbg, args, &base);
     if (status != DBG_OK)
@@ -2279,10 +2279,21 @@ static void describe_image(IN const dbg_image *image, OUT char *detail, IN size_
 
     len = 0;
     detail[0] = '\0';
-    if (image->debug_path[0])
-        len += (size_t)snprintf(detail + len, cap - len, ", pdb %s", image->debug_path);
-    else if (image->file[0] && !image->ids_match)
+    if (image->pdb_file[0])
+        len += (size_t)snprintf(detail + len, cap - len, ", pdb %s", image->pdb_file);
+    if (image->dwarf_file[0] && len < cap)
+        len += (size_t)snprintf(detail + len, cap - len, ", dwarf %s", image->dwarf_file);
+    if (image->ids_file[0] && len < cap)
+        len += (size_t)snprintf(detail + len, cap - len, ", ids %s (fingerprint %016" PRIx64 ")",
+                                image->ids_file, image->fingerprint);
+    if (image->debug_path[0] && !image->pdb_file[0] && !image->dwarf_file[0] && len < cap)
+        len += (size_t)snprintf(detail + len, cap - len, ", debug record %s (not found)",
+                                image->debug_path);
+    else if (!image->debug_path[0] && image->file[0] && !image->ids_match &&
+             strcmp(image->file, image->dwarf_file) && len < cap)
         len += (size_t)snprintf(detail + len, cap - len, ", file %s", image->file);
+    if (len >= cap)
+        len = cap - 1;
     if (image->build_id_len && len < cap)
         len += (size_t)snprintf(detail + len, cap - len, ", build-id ");
     for (index = 0; index < image->build_id_len && len + 3 < cap; index++)
@@ -2294,7 +2305,7 @@ static void describe_image(IN const dbg_image *image, OUT char *detail, IN size_
 static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr)
 {
     dbg_image  image;
-    char       detail[DBG_FIND_PATH * 2];
+    char       detail[DBG_FIND_PATH * 4];
     dbg_status status;
 
     status = dbg_find_image(dbg, addr, &image);
@@ -2315,18 +2326,13 @@ static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr)
         return DBG_OK;
     }
     describe_image(&image, detail, sizeof detail);
-    if (image.ids_match)
-        dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; %s image %" PRIx64 "-%" PRIx64
-                "%s, .ids matched by fingerprint %016" PRIx64 "\n", image.file, image.bias,
-                image_format_name(image.format), image.base, image.base + image.size, detail,
-                image.fingerprint);
-    else if (image.linked)
+    if (image.linked)
         dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; ELF linked at its addresses, "
-                "code %" PRIx64 "-%" PRIx64 "%s\n", image.name, image.bias, image.base,
+                "code %" PRIx64 "-%" PRIx64 "%s\n", image.load_name, image.bias, image.base,
                 image.base + image.size, detail);
     else if (image.name[0])
         dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; %s image %" PRIx64 "-%" PRIx64
-                "%s\n", image.name, image.bias, image_format_name(image.format), image.base,
+                "%s\n", image.load_name, image.bias, image_format_name(image.format), image.base,
                 image.base + image.size, detail);
     else
         dbg_out(dbg, DBG_OUT_NORMAL,
@@ -2895,7 +2901,8 @@ static const cmd_def commands[] = {
     { ".monitor",    cmd_monitor,    0,                       CMD_TARGET,
       ".monitor <text>",            "send a target-specific command" },
     { "load",        cmd_load_syms,  0,                       0,
-      "load <file> <base|start end>", "load module symbols at base, or find it in a range" },
+      "load <file> [base|start end]", "load module symbols at base, find it in a range, or with "
+                                      "no address at the base find showed for it" },
     { "unload",      cmd_unload,     0,                       0,
       "unload <module|addr|*>",     "unload a module's symbols (by name, an address in it, or all)" },
     { "lm",          cmd_lm,         0,                       0,

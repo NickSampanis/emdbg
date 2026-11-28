@@ -336,6 +336,10 @@ typedef struct dbg_image {
     char             name[128];
     char             debug_path[DBG_FIND_PATH];
     char             file[DBG_FIND_PATH];
+    char             pdb_file[DBG_FIND_PATH];
+    char             dwarf_file[DBG_FIND_PATH];
+    char             ids_file[DBG_FIND_PATH];
+    char             load_name[DBG_FIND_PATH];
     uint8_t          build_id[32];
     uint32_t         build_id_len;
     uint64_t         fingerprint;
@@ -343,6 +347,8 @@ typedef struct dbg_image {
 } dbg_image;
 
 dbg_status  dbg_find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_image *image);
+const char *dbg_image_symbol_file(IN const dbg_image *image);
+dbg_status  dbg_sym_load_found(IN OUT dbg_ctx *dbg, IN const char *file);
 
 typedef struct dbg_local {
     bool        is_param;
