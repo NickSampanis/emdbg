@@ -193,15 +193,6 @@ static char *find_symbol_file(IN const dbg_ctx *dbg, IN const char *file)
     return found;
 }
 
-char *sym_find_file(IN const dbg_ctx *dbg, IN const char *file)
-{
-    return find_symbol_file(dbg, file);
-}
-
-bool sym_paths_equal(IN const char *left, IN const char *right)
-{
-    return paths_equal(left, right);
-}
 
 char *sym_locate_any(IN const dbg_ctx *dbg, IN const char *name)
 {
@@ -830,10 +821,12 @@ static dbg_status check_image_match(IN OUT dbg_ctx *dbg, IN uint64_t base,
 
 dbg_status dbg_sym_load(IN OUT dbg_ctx *dbg, IN const char *file, IN uint64_t base)
 {
-    sym_module module;
-    dbg_status status;
+    sym_module  module;
+    const char *remembered;
+    dbg_status  status;
 
-    status = module_parse(dbg, file, base, &module);
+    remembered = found_symbol_file(dbg, file);
+    status = module_parse(dbg, remembered ? remembered : file, base, &module);
     if (status != DBG_OK)
         return status;
     if (module.has_image_fingerprint)

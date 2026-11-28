@@ -815,41 +815,39 @@ const char *dbg_image_symbol_file(IN const dbg_image *image)
     return NULL;
 }
 
-static void choose_load_name(IN const dbg_ctx *dbg, IN OUT dbg_image *image)
-{
-    const char *chosen;
-    char       *by_name;
-
-    snprintf(image->load_name, sizeof image->load_name, "%s", image->name);
-    chosen = dbg_image_symbol_file(image);
-    if (!chosen)
-        return;
-    by_name = sym_find_file(dbg, image->name);
-    if (!by_name || !sym_paths_equal(by_name, chosen))
-        snprintf(image->load_name, sizeof image->load_name, "%s", chosen);
-    free(by_name);
-}
-
 static void remember_image(IN OUT dbg_ctx *dbg, IN const dbg_image *image)
 {
-    int index;
-    int slot;
+    const char *chosen;
+    int         index;
+    int         slot;
 
-    for (index = 0; index < dbg->found_image_count; index++) {
-        if (names_match(dbg->found_images[index].name, image->name)) {
-            dbg->found_images[index].addr = image->base;
-            return;
-        }
-    }
-    if (dbg->found_image_count < FOUND_IMAGE_SLOTS) {
+    slot = -1;
+    for (index = 0; index < dbg->found_image_count && slot < 0; index++)
+        if (names_match(dbg->found_images[index].name, image->name))
+            slot = index;
+    if (slot < 0 && dbg->found_image_count < FOUND_IMAGE_SLOTS) {
         slot = dbg->found_image_count++;
-    } else {
+    } else if (slot < 0) {
         slot = dbg->found_image_next;
         dbg->found_image_next = (dbg->found_image_next + 1) % FOUND_IMAGE_SLOTS;
     }
+    chosen = dbg_image_symbol_file(image);
     snprintf(dbg->found_images[slot].name, sizeof dbg->found_images[slot].name, "%s",
              image->name);
+    snprintf(dbg->found_images[slot].symbol_file, sizeof dbg->found_images[slot].symbol_file,
+             "%s", chosen ? chosen : "");
     dbg->found_images[slot].addr = image->base;
+}
+
+const char *found_symbol_file(IN const dbg_ctx *dbg, IN const char *name)
+{
+    int index;
+
+    for (index = 0; index < dbg->found_image_count; index++)
+        if (names_match(dbg->found_images[index].name, name) &&
+            dbg->found_images[index].symbol_file[0])
+            return dbg->found_images[index].symbol_file;
+    return NULL;
 }
 
 dbg_status dbg_find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_image *image)
@@ -862,7 +860,7 @@ dbg_status dbg_find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_image *
     if (status == DBG_OK && image->format != DBG_IMAGE_NONE && image->contains &&
         image->name[0]) {
         find_symbol_files(dbg, image);
-        choose_load_name(dbg, image);
+        snprintf(image->load_name, sizeof image->load_name, "%s", image->name);
         remember_image(dbg, image);
     }
     return status;

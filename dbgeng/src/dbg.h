@@ -432,6 +432,7 @@ typedef struct sym_builder {
 
 typedef struct found_image {
     char     name[128];
+    char     symbol_file[DBG_FIND_PATH];
     uint64_t addr;
 } found_image;
 
@@ -699,8 +700,6 @@ typedef enum sym_file_kind {
 } sym_file_kind;
 
 sym_file_kind sym_file_kind_of(IN const char *path);
-char         *sym_find_file(IN const dbg_ctx *dbg, IN const char *file);
-bool          sym_paths_equal(IN const char *left, IN const char *right);
 char         *sym_locate_any(IN const dbg_ctx *dbg, IN const char *name);
 
 dbg_status ids_parse_v2(IN dbg_ctx *dbg, IN OUT sym_module *module, IN const uint8_t *data,
@@ -713,6 +712,7 @@ bool       image_pdb_id(IN OUT dbg_ctx *dbg, IN uint64_t base, OUT uint8_t *guid
 bool       image_locate(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT uint64_t *base);
 bool       image_fingerprint(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT uint64_t *fingerprint);
 bool       image_find_ids(IN dbg_ctx *dbg, IN uint64_t fingerprint, OUT char *path, IN size_t cap);
+const char *found_symbol_file(IN const dbg_ctx *dbg, IN const char *name);
 
 bool       frame_unwind(IN OUT dbg_ctx *dbg, IN uint64_t pc, IN uint64_t lookup,
                         OUT unwind_result *rule);
