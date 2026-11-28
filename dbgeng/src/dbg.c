@@ -361,6 +361,26 @@ void dbg_disconnect(IN OUT dbg_ctx *dbg)
         emit(dbg, DBG_EV_DISCONNECTED);
 }
 
+dbg_status dbg_detach(IN OUT dbg_ctx *dbg)
+{
+    em_empty   empty_req;
+    dbg_status status;
+
+    if (dbg->state == DBG_STATE_DISCONNECTED)
+        return DBG_E_DISCONNECTED;
+    if (!dbg_target_supports(dbg, EM_CMD_DETACH))
+        return DBG_E_UNSUPPORTED;
+    bp_unplant_all(dbg);
+    memset(&empty_req, 0, sizeof empty_req);
+    status = link_call(&dbg->link, EM_CMD_DETACH, &empty_req, sizeof empty_req, NULL, 0, NULL, 0,
+                       NULL, DBG_CALL_TIMEOUT_MS);
+    if (status != DBG_OK)
+        return check_link(dbg, status);
+    link_close(&dbg->link);
+    dbg_disconnect(dbg);
+    return DBG_OK;
+}
+
 void dbg_poll(IN OUT dbg_ctx *dbg)
 {
     if (!dbg->link.open) {
@@ -1786,16 +1806,16 @@ dbg_status dbg_monitor(IN OUT dbg_ctx *dbg, IN const char *cmd)
     status = link_call(&dbg->link, EM_CMD_MONITOR, &empty_req, sizeof empty_req, cmd,
                        (uint32_t)strlen(cmd), dbg->scratch, LINK_MAX_PAYLOAD, &reply_len,
                        DBG_CALL_TIMEOUT_MS);
+    if (status == DBG_OK && reply_len) {
+        dbg->scratch[reply_len] = '\0';
+        if (dbg->cb.output)
+            dbg->cb.output(dbg->cb.user, DBG_OUT_TARGET, (const char *)dbg->scratch);
+    }
     if (status == DBG_OK && dbg_cpu_stopped(dbg, dbg->cpu)) {
         dbg->regs.valid = 0;
         if (dbg_fetch_regs(dbg, EM_RB_STOPPED_SET & dbg->target.regblocks) == DBG_OK)
             dbg->mode = cpu_mode_of(&dbg->regs, dbg->mode);
         dbg->stop_generation++;
-    }
-    if (status == DBG_OK && reply_len) {
-        dbg->scratch[reply_len] = '\0';
-        if (dbg->cb.output)
-            dbg->cb.output(dbg->cb.user, DBG_OUT_TARGET, (const char *)dbg->scratch);
     }
     return check_link(dbg, status);
 }

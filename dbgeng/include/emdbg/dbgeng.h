@@ -77,6 +77,7 @@ void        dbg_destroy(OPT_IN dbg_ctx *dbg);
 
 dbg_status  dbg_connect(IN OUT dbg_ctx *dbg, IN const char *host, IN uint16_t port);
 void        dbg_disconnect(IN OUT dbg_ctx *dbg);
+dbg_status  dbg_detach(IN OUT dbg_ctx *dbg);
 
 void        dbg_poll(IN OUT dbg_ctx *dbg);
 

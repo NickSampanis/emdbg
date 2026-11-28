@@ -320,6 +320,7 @@ int main(int argc, char **argv)
         printf("is emstub_fake_target --cpus 3 running?\n");
         return 1;
     }
+    CHECK(dbg_monitor(dbg, "reset") == DBG_OK);
     CHECK(dbg_cpu_count(dbg) == 3);
     CHECK(dbg_target_has_run_set(dbg));
     if (dbg_cpu_count(dbg) != 3 || !dbg_target_has_run_set(dbg)) {

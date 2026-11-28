@@ -1939,7 +1939,24 @@ static dbg_status cmd_disconnect(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN 
     if (status != DBG_OK)
         return status;
     dbg_disconnect(dbg);
-    dbg_out(dbg, DBG_OUT_NORMAL, "disconnected\n");
+    dbg_out(dbg, DBG_OUT_NORMAL, "disconnected, target left stopped\n");
+    return DBG_OK;
+}
+
+static dbg_status cmd_detach(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    dbg_status status;
+
+    (void)arg;
+    status = arg_end(args);
+    if (status != DBG_OK)
+        return status;
+    status = dbg_detach(dbg);
+    if (status == DBG_E_UNSUPPORTED)
+        return cmd_fail(args, NULL, "the target cannot detach; .disconnect leaves it as it is");
+    if (status != DBG_OK)
+        return status;
+    dbg_out(dbg, DBG_OUT_NORMAL, "detached, target running\n");
     return DBG_OK;
 }
 
@@ -2897,7 +2914,9 @@ static const cmd_def commands[] = {
     { ".connect",    cmd_connect,    0,                       0,
       ".connect [host[:port]]",     "connect to a stub (default 127.0.0.1:4242)" },
     { ".disconnect", cmd_disconnect, 0,                       CMD_TARGET,
-      ".disconnect",                "close the connection" },
+      ".disconnect",                "close the connection, leaving the target stopped" },
+    { ".detach",     cmd_detach,     0,                       CMD_TARGET,
+      ".detach",                    "remove all breakpoints, let the target run and disconnect" },
     { ".monitor",    cmd_monitor,    0,                       CMD_TARGET,
       ".monitor <text>",            "send a target-specific command" },
     { "load",        cmd_load_syms,  0,                       0,

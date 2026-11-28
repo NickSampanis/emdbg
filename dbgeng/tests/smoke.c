@@ -1131,6 +1131,55 @@ static void inline_step_checks(dbg_ctx *dbg)
     CHECK(dbg_exec(dbg, "unload inline") == DBG_OK);
 }
 
+static unsigned long long target_executed(dbg_ctx *dbg)
+{
+    unsigned long long executed;
+    const char        *at;
+
+    executed = 0;
+    captured[0] = '\0';
+    if (dbg_monitor(dbg, "info") != DBG_OK)
+        return 0;
+    at = strstr(captured, "fake target: ");
+    if (at)
+        sscanf(at, "fake target: %llu", &executed);
+    return executed;
+}
+
+static void test_reconnect(dbg_ctx *dbg, const char *host, uint16_t port)
+{
+    unsigned long long executed;
+    uint64_t           pc;
+
+    CHECK(dbg_monitor(dbg, "reset") == DBG_OK);
+    pc = dbg_pc(dbg);
+    executed = target_executed(dbg);
+    dbg_disconnect(dbg);
+    CHECK(dbg_connect(dbg, host, port) == DBG_OK);
+    CHECK(dbg_get_state(dbg) == DBG_STATE_STOPPED && dbg_pc(dbg) == pc);
+    CHECK(target_executed(dbg) == executed);
+
+    CHECK(dbg_continue(dbg) == DBG_OK && dbg_get_state(dbg) == DBG_STATE_RUNNING);
+    sleep_ms(20);
+    dbg_disconnect(dbg);
+    sleep_ms(20);
+    CHECK(dbg_connect(dbg, host, port) == DBG_OK);
+    CHECK(dbg_get_state(dbg) == DBG_STATE_STOPPED);
+    executed = target_executed(dbg);
+    sleep_ms(20);
+    dbg_disconnect(dbg);
+    CHECK(dbg_connect(dbg, host, port) == DBG_OK);
+    CHECK(target_executed(dbg) == executed);
+
+    CHECK(dbg_exec(dbg, "bp 401040") == DBG_OK);
+    CHECK(dbg_detach(dbg) == DBG_OK && dbg_get_state(dbg) == DBG_STATE_DISCONNECTED);
+    sleep_ms(20);
+    CHECK(dbg_connect(dbg, host, port) == DBG_OK);
+    CHECK(dbg_get_state(dbg) == DBG_STATE_STOPPED);
+    CHECK(target_executed(dbg) > executed);
+    CHECK(dbg_exec(dbg, "bc *") == DBG_OK);
+}
+
 int main(int argc, char **argv)
 {
     static const uint8_t checksum_start[] = { 0x31, 0xC0, 0x85, 0xF6 };
@@ -1162,6 +1211,7 @@ int main(int argc, char **argv)
         return 1;
     }
     CHECK(dbg_get_state(dbg) == DBG_STATE_STOPPED);          /* fake target starts stopped */
+    CHECK(dbg_monitor(dbg, "reset") == DBG_OK);
     CHECK(dbg_target(dbg) && dbg_target(dbg)->cpu_count == 1);
     CHECK(dbg_target_supports(dbg, EM_CMD_BP_SET));
     CHECK(!dbg_target_supports(dbg, EM_CMD_READ_MSR));
@@ -1316,6 +1366,8 @@ int main(int argc, char **argv)
     }
     else
         printf("no VMX state reported: start emstub_fake_target --vmx to test guest memory\n");
+
+    test_reconnect(dbg, host, port);
 
     dbg_disconnect(dbg);
     CHECK(dbg_get_state(dbg) == DBG_STATE_DISCONNECTED);

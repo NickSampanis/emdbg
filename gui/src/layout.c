@@ -658,6 +658,10 @@ static void main_menu(app_state *app)
     if (igBeginMenu("File", true)) {
         if (igMenuItem_Bool(connected ? "Disconnect" : "Connect", NULL, false, app->dbg != NULL))
             connect_or_disconnect(app);
+        if (igMenuItem_Bool("Detach", NULL, false, connected))
+            app_exec(app, NULL, ".detach");
+        igSetItemTooltip("Removes all breakpoints, lets the target run and disconnects. "
+                         "Disconnect leaves the target stopped.");
         igSeparator();
         if (igMenuItem_Bool("Folders (symbols, sources, executables)...", NULL, false, app->dbg != NULL))
             app->open_paths = true;
