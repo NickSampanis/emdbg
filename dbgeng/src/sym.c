@@ -21,7 +21,7 @@
 #define CR0_PG           0x80000000u
 #define ELF_CHECK_BYTES  256u
 
-static const char *const symbol_extensions[] = { ".ids", ".pdb", ".debug", ".elf", ".so" };
+static const char *const symbol_extensions[] = { ".pdb", ".debug", ".elf", ".so", ".ids" };
 static const char *const image_extensions[] = { ".efi", ".dll", ".exe", ".sys" };
 
 static uint32_t read_u32(IN const uint8_t *bytes)
