@@ -655,24 +655,68 @@ static dbg_status module_add(IN OUT dbg_ctx *dbg, IN OUT sym_module *module)
     return DBG_OK;
 }
 
-static void check_pdb_match(IN OUT dbg_ctx *dbg, IN const sym_module *module)
+static uint64_t module_image_addr(IN const sym_module *module)
 {
-    uint8_t  guid[16];
-    uint32_t age;
+    return module->pub.function_count ? module->funcs[0].start : module->pub.base;
+}
+
+static dbg_status load_matching_ids(IN OUT dbg_ctx *dbg, IN uint64_t base,
+                                    IN OUT sym_module *module, IN uint64_t image_addr,
+                                    OPT_IN const uint64_t *known_fingerprint,
+                                    OUT bool *replaced)
+{
+    sym_module replacement;
+    char       path[DBG_FIND_PATH];
+    uint64_t   fingerprint;
+    dbg_status status;
+
+    *replaced = false;
+    if (known_fingerprint)
+        fingerprint = *known_fingerprint;
+    else if (!image_fingerprint(dbg, image_addr, &fingerprint))
+        return DBG_OK;
+    if (!image_find_ids(dbg, fingerprint, path, sizeof path) ||
+        paths_equal(path, module->symbol_file))
+        return DBG_OK;
+    dbg_out(dbg, DBG_OUT_NORMAL,
+            "%s was made from a different build than the image at %016" PRIx64
+            ", loading %s, which matches it\n", module->symbol_file, image_addr, path);
+    status = module_parse(dbg, path, base, &replacement);
+    if (status != DBG_OK)
+        return status;
+    module_free(module);
+    *module = replacement;
+    *replaced = true;
+    return DBG_OK;
+}
+
+static dbg_status check_pdb_match(IN OUT dbg_ctx *dbg, IN uint64_t base,
+                                  IN OUT sym_module *module)
+{
+    uint8_t    guid[16];
+    uint32_t   age;
+    bool       replaced;
+    dbg_status status;
 
     if (!module->has_pdb_id || !image_pdb_id(dbg, module->pub.base, guid, &age))
-        return;
+        return DBG_OK;
     if (!memcmp(guid, module->pdb_guid, sizeof guid) && age == module->pdb_age)
-        return;
+        return DBG_OK;
+    status = load_matching_ids(dbg, base, module, module_image_addr(module), NULL, &replaced);
+    if (status != DBG_OK || replaced)
+        return status;
     dbg_out(dbg, DBG_OUT_ERROR,
             "warning: %s does not match the image at %016" PRIx64
             " (PDB age %u, image age %u%s): lines and names may be wrong\n",
             module->symbol_file, module->pub.base, module->pdb_age, age,
             memcmp(guid, module->pdb_guid, sizeof guid) ? ", different GUID" : "");
+    return DBG_OK;
 }
 
-static void compare_elf_code(IN OUT dbg_ctx *dbg, IN const sym_module *module,
-                             IN const elf_file *elf, IN const uint8_t *relocated)
+static bool compare_elf_code(IN OUT dbg_ctx *dbg, IN const sym_module *module,
+                             IN const elf_file *elf, IN const uint8_t *relocated,
+                             OUT uint64_t *code_addr, OUT uint32_t *differ_count,
+                             OUT uint32_t *compared_count)
 {
     uint8_t  memory[ELF_CHECK_BYTES];
     uint64_t start;
@@ -688,8 +732,12 @@ static void compare_elf_code(IN OUT dbg_ctx *dbg, IN const sym_module *module,
     done = 0;
     compared = 0;
     differ = 0;
+    *code_addr = 0;
+    *differ_count = 0;
+    *compared_count = 0;
     if (!elf_code_span(elf, &start, &end) || !elf_vaddr_offset(elf, start, &offset, &available))
-        return;
+        return false;
+    *code_addr = module->bias + start;
     len = available < ELF_CHECK_BYTES ? (uint32_t)available : ELF_CHECK_BYTES;
     dbg_read_mem(dbg, paging_enabled(dbg) ? EM_SPACE_VIRT : EM_SPACE_PHYS, module->bias + start,
                  memory, len, &done);
@@ -697,7 +745,7 @@ static void compare_elf_code(IN OUT dbg_ctx *dbg, IN const sym_module *module,
         dbg_out(dbg, DBG_OUT_NORMAL,
                 "note: cannot read %016" PRIx64 " to check %s against memory\n",
                 module->bias + start, module->symbol_file);
-        return;
+        return false;
     }
     for (index = 0; index < len; index++) {
         if (relocated[offset + index])
@@ -706,89 +754,98 @@ static void compare_elf_code(IN OUT dbg_ctx *dbg, IN const sym_module *module,
         if (memory[index] != elf->data[offset + index])
             differ++;
     }
-    if (differ)
-        dbg_out(dbg, DBG_OUT_ERROR,
-                "warning: %s does not match the memory at %016" PRIx64
-                " (%u of %u bytes differ): names and lines may be wrong\n",
-                module->symbol_file, module->bias + start, differ, compared);
+    *differ_count = differ;
+    *compared_count = compared;
+    return differ != 0;
 }
 
-static void check_elf_match(IN OUT dbg_ctx *dbg, IN const sym_module *module)
+static dbg_status check_elf_match(IN OUT dbg_ctx *dbg, IN uint64_t base,
+                                  IN OUT sym_module *module)
 {
-    elf_file elf;
-    uint8_t *data;
-    uint8_t *relocated;
-    size_t   size;
+    elf_file   elf;
+    uint8_t   *data;
+    uint8_t   *relocated;
+    size_t     size;
+    uint64_t   code_addr;
+    uint32_t   differ;
+    uint32_t   compared;
+    bool       mismatch;
+    bool       replaced;
+    dbg_status status;
 
     size = 0;
     relocated = NULL;
+    mismatch = false;
+    code_addr = 0;
+    differ = 0;
+    compared = 0;
     if (!module->is_elf || !dbg_cpu_stopped(dbg, dbg->cpu))
-        return;
+        return DBG_OK;
     data = sym_read_file(module->symbol_file, &size);
     if (!data)
-        return;
+        return DBG_OK;
     if (elf_open(data, size, &elf) == DBG_OK) {
         if (elf_mark_relocated(&elf, &relocated) == DBG_OK)
-            compare_elf_code(dbg, module, &elf, relocated);
+            mismatch = compare_elf_code(dbg, module, &elf, relocated, &code_addr, &differ,
+                                        &compared);
         elf_close(&elf);
     }
     free(relocated);
     free(data);
+    if (!mismatch)
+        return DBG_OK;
+    status = load_matching_ids(dbg, base, module, code_addr, NULL, &replaced);
+    if (status != DBG_OK || replaced)
+        return status;
+    dbg_out(dbg, DBG_OUT_ERROR,
+            "warning: %s does not match the memory at %016" PRIx64
+            " (%u of %u bytes differ): names and lines may be wrong\n",
+            module->symbol_file, code_addr, differ, compared);
+    return DBG_OK;
 }
 
 static dbg_status check_image_match(IN OUT dbg_ctx *dbg, IN uint64_t base,
-                                    IN OUT sym_module *module, OUT bool *reported)
+                                    IN OUT sym_module *module)
 {
-    sym_module replacement;
-    char       path[DBG_FIND_PATH];
     uint64_t   image_addr;
     uint64_t   fingerprint;
+    bool       replaced;
     dbg_status status;
 
-    *reported = false;
     if (!module->has_image_fingerprint || !module->pub.function_count)
         return DBG_OK;
     image_addr = module->funcs[0].start;
     if (!image_fingerprint(dbg, image_addr, &fingerprint) ||
         fingerprint == module->image_fingerprint)
         return DBG_OK;
-    *reported = true;
-    if (!image_find_ids(dbg, fingerprint, path, sizeof path) ||
-        paths_equal(path, module->symbol_file)) {
-        dbg_out(dbg, DBG_OUT_ERROR,
-                "warning: %s was made from a different build than the image at %016" PRIx64
-                " and no .ids in the symbol or executable folders matches it: names and lines "
-                "may be wrong\n", module->symbol_file, image_addr);
-        return DBG_OK;
-    }
-    dbg_out(dbg, DBG_OUT_NORMAL,
-            "%s was made from a different build than the image at %016" PRIx64
-            ", loading %s, which matches it\n", module->symbol_file, image_addr, path);
-    status = module_parse(dbg, path, base, &replacement);
-    if (status != DBG_OK)
+    status = load_matching_ids(dbg, base, module, image_addr, &fingerprint, &replaced);
+    if (status != DBG_OK || replaced)
         return status;
-    module_free(module);
-    *module = replacement;
+    dbg_out(dbg, DBG_OUT_ERROR,
+            "warning: %s was made from a different build than the image at %016" PRIx64
+            " and no .ids in the symbol or executable folders matches it: names and lines "
+            "may be wrong\n", module->symbol_file, image_addr);
     return DBG_OK;
 }
 
 dbg_status dbg_sym_load(IN OUT dbg_ctx *dbg, IN const char *file, IN uint64_t base)
 {
     sym_module module;
-    bool       reported;
     dbg_status status;
 
     status = module_parse(dbg, file, base, &module);
     if (status != DBG_OK)
         return status;
-    status = check_image_match(dbg, base, &module, &reported);
+    if (module.has_image_fingerprint)
+        status = check_image_match(dbg, base, &module);
+    else if (module.has_pdb_id)
+        status = check_pdb_match(dbg, base, &module);
+    else if (module.is_elf)
+        status = check_elf_match(dbg, base, &module);
     if (status != DBG_OK) {
         module_free(&module);
         return status;
     }
-    if (!reported)
-        check_pdb_match(dbg, &module);
-    check_elf_match(dbg, &module);
     return module_add(dbg, &module);
 }
 
