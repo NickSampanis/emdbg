@@ -1172,7 +1172,8 @@ dbg_status dbg_bp_add_cpu(IN OUT dbg_ctx *dbg, IN uint8_t type, IN uint64_t addr
     if (existing) {
         if (id)
             *id = existing->pub.id;
-        return DBG_OK;
+        /* setting a bp on one that exists enables it again */
+        return dbg_bp_enable(dbg, existing->pub.id, true);
     }
 
     if (dbg->bp_count == dbg->bp_cap) {

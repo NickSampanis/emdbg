@@ -25,6 +25,7 @@
 #define DEBUG_ENTRIES_READ (16u * 28u)
 #define LINKED_CHECK_BYTES  64u
 #define LINKED_MIN_COMPARED 16u
+#define LINKED_MAX_DIFFER_RATIO 8u
 
 typedef struct image_search {
     const image_header *header;
@@ -62,7 +63,7 @@ typedef struct find_state {
 } find_state;
 
 static void walk_dirs(IN dbg_ctx *dbg, IN const char *dirs, OUT char *dir_text, IN plat_dir_fn fn,
-                      IN void *user)
+                      IN void *user, IN bool quiet)
 {
     const char *dir;
     const char *dir_end;
@@ -79,7 +80,7 @@ static void walk_dirs(IN dbg_ctx *dbg, IN const char *dirs, OUT char *dir_text, 
             continue;
         memcpy(dir_text, dir, dir_len);
         dir_text[dir_len] = '\0';
-        if (plat_list_dir(dir_text, fn, user) != 0)
+        if (plat_list_dir(dir_text, fn, user) != 0 && !quiet)
             dbg_out(dbg, DBG_OUT_ERROR, "%s: cannot list the folder\n", dir_text);
     }
 }
@@ -255,9 +256,10 @@ static void normalize_extension(IN const char *extension, OUT char *normalized, 
     snprintf(normalized, cap, "%s%s", *extension == '.' ? "" : ".", extension);
 }
 
-dbg_status dbg_find(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint32_t len,
-                    IN const char *extension, OPT_IN const char *dirs, OUT dbg_find_match *matches,
-                    IN int max, OUT int *count, OUT int *files_searched)
+static dbg_status find_bytes(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint32_t len,
+                             IN const char *extension, OPT_IN const char *dirs,
+                             OUT dbg_find_match *matches, IN int max, OUT int *count,
+                             OUT int *files_searched, IN bool quiet)
 {
     find_state   state;
     byte_pattern pattern;
@@ -282,15 +284,18 @@ dbg_status dbg_find(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint32_t len,
     if (!dirs || !*dirs)
         dirs = dbg_get_exe_path(dbg);
     if (!*dirs) {
-        dbg_out(dbg, DBG_OUT_ERROR, "no folder given and no executable folders set (.exepath)\n");
+        if (!quiet)
+            dbg_out(dbg, DBG_OUT_ERROR,
+                    "no folder given and no executable folders set (.exepath)\n");
         return DBG_E_BADARG;
     }
     normalize_extension(extension, normalized, sizeof normalized);
     status = dbg_read_mem(dbg, paging_enabled(dbg) ? EM_SPACE_VIRT : EM_SPACE_PHYS, addr, span,
                           len + FIND_SLIDE, &done);
     if (done < len) {
-        dbg_out(dbg, DBG_OUT_ERROR, "cannot read %u bytes at %llx\n", len,
-                (unsigned long long)addr);
+        if (!quiet)
+            dbg_out(dbg, DBG_OUT_ERROR, "cannot read %u bytes at %llx\n", len,
+                    (unsigned long long)addr);
         return status == DBG_OK ? DBG_E_FAULT : status;
     }
 
@@ -305,21 +310,24 @@ dbg_status dbg_find(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint32_t len,
     pattern.len = len;
     usable = usable_count(pattern.wildcard, len);
     if (distinct_usable(&pattern) < FIND_MIN_DISTINCT && usable >= FIND_MIN_DISTINCT) {
-        dbg_out(dbg, DBG_OUT_ERROR,
-                "the bytes at %llx are nearly all the same (%02x...) and would match "
-                "everywhere; pick an address with code or data\n",
-                (unsigned long long)addr, span[0]);
+        if (!quiet)
+            dbg_out(dbg, DBG_OUT_ERROR,
+                    "the bytes at %llx are nearly all the same (%02x...) and would match "
+                    "everywhere; pick an address with code or data\n",
+                    (unsigned long long)addr, span[0]);
         return DBG_E_BADARG;
     }
     if (usable < FIND_MIN_USABLE && usable < len) {
-        dbg_out(dbg, DBG_OUT_ERROR,
-                "only %u of %u bytes are left after masking addresses; use a larger L\n",
-                usable, len);
+        if (!quiet)
+            dbg_out(dbg, DBG_OUT_ERROR,
+                    "only %u of %u bytes are left after masking addresses; use a larger L\n",
+                    usable, len);
         return DBG_E_BADARG;
     }
-    dbg_out(dbg, DBG_OUT_NORMAL, "searching %u bytes at %llx (%s, %u masked as addresses)\n", len,
-            (unsigned long long)(addr + window), decoded < FIND_MIN_USABLE ? "data" : "code",
-            len - usable);
+    if (!quiet)
+        dbg_out(dbg, DBG_OUT_NORMAL, "searching %u bytes at %llx (%s, %u masked as addresses)\n",
+                len, (unsigned long long)(addr + window),
+                decoded < FIND_MIN_USABLE ? "data" : "code", len - usable);
 
     memset(&state, 0, sizeof state);
     state.dbg = dbg;
@@ -330,10 +338,17 @@ dbg_status dbg_find(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint32_t len,
     state.matches = matches;
     state.max = max;
     state.status = DBG_OK;
-    walk_dirs(dbg, dirs, dir_text, search_file, &state);
+    walk_dirs(dbg, dirs, dir_text, search_file, &state, quiet);
     *count = state.count;
     *files_searched = state.files;
     return state.status;
+}
+
+dbg_status dbg_find(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint32_t len,
+                    IN const char *extension, OPT_IN const char *dirs, OUT dbg_find_match *matches,
+                    IN int max, OUT int *count, OUT int *files_searched)
+{
+    return find_bytes(dbg, addr, len, extension, dirs, matches, max, count, files_searched, false);
 }
 
 static bool header_magic(IN const uint8_t *bytes)
@@ -506,9 +521,9 @@ bool image_find_ids(IN dbg_ctx *dbg, IN uint64_t fingerprint, OUT char *path, IN
     if (!fingerprint || !cap)
         return false;
     if (*dbg_get_sym_path(dbg))
-        walk_dirs(dbg, dbg_get_sym_path(dbg), dir_text, match_ids, &search);
+        walk_dirs(dbg, dbg_get_sym_path(dbg), dir_text, match_ids, &search, false);
     if (!search.found && *dbg_get_exe_path(dbg))
-        walk_dirs(dbg, dbg_get_exe_path(dbg), dir_text, match_ids, &search);
+        walk_dirs(dbg, dbg_get_exe_path(dbg), dir_text, match_ids, &search, false);
     return search.found;
 }
 
@@ -547,9 +562,9 @@ static bool try_header(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t header
         search.out = image;
         search.dir = dir_text;
         if (*dbg_get_exe_path(dbg))
-            walk_dirs(dbg, dbg_get_exe_path(dbg), dir_text, match_file, &search);
+            walk_dirs(dbg, dbg_get_exe_path(dbg), dir_text, match_file, &search, false);
         if (!image->file[0] && *dbg_get_sym_path(dbg))
-            walk_dirs(dbg, dbg_get_sym_path(dbg), dir_text, match_file, &search);
+            walk_dirs(dbg, dbg_get_sym_path(dbg), dir_text, match_file, &search, false);
         if (image->file[0])
             module_name_from(image->file, image->name, sizeof image->name);
     }
@@ -643,10 +658,12 @@ static bool linked_bytes_match(IN OUT dbg_ctx *dbg, IN const elf_file *elf,
     uint32_t len;
     uint32_t done;
     uint32_t index;
-    uint32_t compared;
+    uint32_t matched;
+    uint32_t differed;
 
     done = 0;
-    compared = 0;
+    matched = 0;
+    differed = 0;
     if (!elf_vaddr_offset(elf, addr, &offset, &available))
         return false;
     if (available > section->addr + section->size - addr)
@@ -657,11 +674,13 @@ static bool linked_bytes_match(IN OUT dbg_ctx *dbg, IN const elf_file *elf,
     for (index = 0; index < len; index++) {
         if (relocated[offset + index])
             continue;
-        if (memory[index] != elf->data[offset + index])
-            return false;
-        compared++;
+        if (memory[index] == elf->data[offset + index])
+            matched++;
+        else
+            differed++;
     }
-    return compared >= LINKED_MIN_COMPARED;
+    return matched >= LINKED_MIN_COMPARED &&
+           differed * LINKED_MAX_DIFFER_RATIO <= matched + differed;
 }
 
 static void match_linked_file(IN OUT void *user, IN const char *name)
@@ -720,9 +739,9 @@ static void find_linked_elf(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN OUT dbg_im
     search.space = paging_enabled(dbg) ? EM_SPACE_VIRT : EM_SPACE_PHYS;
     search.image = image;
     if (*dbg_get_sym_path(dbg))
-        walk_dirs(dbg, dbg_get_sym_path(dbg), dir_text, match_linked_file, &search);
+        walk_dirs(dbg, dbg_get_sym_path(dbg), dir_text, match_linked_file, &search, false);
     if (!image->linked && *dbg_get_exe_path(dbg))
-        walk_dirs(dbg, dbg_get_exe_path(dbg), dir_text, match_linked_file, &search);
+        walk_dirs(dbg, dbg_get_exe_path(dbg), dir_text, match_linked_file, &search, false);
 }
 
 static bool names_match(IN const char *left, IN const char *right)
@@ -732,6 +751,56 @@ static bool names_match(IN const char *left, IN const char *right)
         right++;
     }
     return *left == '\0' && *right == '\0';
+}
+
+dbg_status dbg_find_symbols(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint32_t len,
+                            OPT_IN const char *dirs, OUT dbg_find_match *matches, IN int max,
+                            OUT int *count, OUT int *files_searched)
+{
+    static const char *const extensions[2] = { ".elf", ".debug" };
+    int        stored;
+    int        files;
+    int        pass;
+    int        kept;
+    int        pass_count;
+    int        pass_files;
+    int        index;
+    int        prior;
+    bool       duplicate;
+    dbg_status status;
+
+    stored = 0;
+    files = 0;
+    *count = 0;
+    *files_searched = 0;
+    for (pass = 0; pass < 2 && stored < max; pass++) {
+        pass_count = 0;
+        pass_files = 0;
+        status = find_bytes(dbg, addr, len, extensions[pass], dirs, matches + stored, max - stored,
+                            &pass_count, &pass_files, true);
+        files += pass_files;
+        if (status == DBG_E_DISCONNECTED || status == DBG_E_NOMEM)
+            return status;
+        if (status != DBG_OK)
+            continue;
+        if (pass_count > max - stored)
+            pass_count = max - stored;
+        kept = 0;
+        for (index = 0; index < pass_count; index++) {
+            duplicate = false;
+            for (prior = 0; prior < stored + kept && !duplicate; prior++)
+                duplicate = names_match(matches[prior].file, matches[stored + index].file);
+            if (duplicate)
+                continue;
+            if (kept != index)
+                matches[stored + kept] = matches[stored + index];
+            kept++;
+        }
+        stored += kept;
+    }
+    *count = stored;
+    *files_searched = files;
+    return DBG_OK;
 }
 
 static void take_file(IN const char *path, IN sym_file_kind kind, IN OUT char *out)

@@ -14,6 +14,7 @@
 #define MAX_EDIT_VALUES 256
 #define MAX_SYMBOL_LINES 500
 #define MAX_FIND_MATCHES 64
+#define DEEP_FIND_LEN    0x40u
 
 enum { PATH_SYMBOL, PATH_SOURCE, PATH_EXECUTABLE };
 
@@ -687,7 +688,9 @@ static dbg_status add_bp(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uint8_t 
     existing = bp_find(dbg, addr, type);
     if (existing && args->cpus) {
         id = existing->pub.id;
-        status = dbg_bp_set_cpu(dbg, id, cpu);
+        status = dbg_bp_enable(dbg, id, true);
+        if (status == DBG_OK)
+            status = dbg_bp_set_cpu(dbg, id, cpu);
         if (status == DBG_OK && cpu == EM_CPU_ALL)
             dbg_out(dbg, DBG_OUT_NORMAL, "Breakpoint %u now stops every processor\n", id);
         else if (status == DBG_OK)
@@ -2239,6 +2242,22 @@ static void print_find_match(IN dbg_ctx *dbg, IN const dbg_find_match *match)
                 " (not a PE image)\n", module_len, name, match->base, name, match->offset);
 }
 
+static void print_find_matches(IN dbg_ctx *dbg, IN const dbg_find_match *matches,
+                               IN int count, IN int max)
+{
+    int shown;
+    int pass;
+    int index;
+
+    shown = count < max ? count : max;
+    for (pass = 0; pass < 2; pass++)
+        for (index = 0; index < shown; index++)
+            if (matches[index].aligned == (pass == 0))
+                print_find_match(dbg, &matches[index]);
+    if (count > shown)
+        dbg_out(dbg, DBG_OUT_NORMAL, "... %d more\n", count - shown);
+}
+
 static dbg_status eval_word(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint64_t *number)
 {
     cmd_args   word_args;
@@ -2319,11 +2338,38 @@ static void describe_image(IN const dbg_image *image, OUT char *detail, IN size_
         snprintf(detail + len, cap - len, ", header at %" PRIx64, image->header);
 }
 
+static dbg_status find_symbol_bytes(IN OUT dbg_ctx *dbg, IN uint64_t addr)
+{
+    dbg_find_match *matches;
+    int             count;
+    int             files;
+    dbg_status      status;
+
+    count = 0;
+    files = 0;
+    matches = malloc(MAX_FIND_MATCHES * sizeof *matches);
+    if (!matches)
+        return DBG_E_NOMEM;
+    dbg_out(dbg, DBG_OUT_NORMAL, "  searching the .elf and .debug files in the symbol and "
+            "executable folders for the %u bytes at %" PRIx64 "\n", DEEP_FIND_LEN, addr);
+    status = dbg_find_symbols(dbg, addr, DEEP_FIND_LEN, NULL, matches, MAX_FIND_MATCHES, &count,
+                              &files);
+    if (status == DBG_OK) {
+        print_find_matches(dbg, matches, count, MAX_FIND_MATCHES);
+        dbg_out(dbg, DBG_OUT_NORMAL, "  %d match%s in %d file%s; find <addr> <ext> searches one "
+                "extension, find <addr> <ext> L<n> <dir> one folder\n", count,
+                count == 1 ? "" : "es", files, files == 1 ? "" : "s");
+    }
+    free(matches);
+    return status;
+}
+
 static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr)
 {
-    dbg_image  image;
-    char       detail[DBG_FIND_PATH * 4];
-    dbg_status status;
+    dbg_image   image;
+    char        detail[DBG_FIND_PATH * 4];
+    const char *symbols;
+    dbg_status  status;
 
     status = dbg_find_image(dbg, addr, &image);
     if (status != DBG_OK)
@@ -2331,33 +2377,36 @@ static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr)
     if (image.format == DBG_IMAGE_NONE) {
         dbg_out(dbg, DBG_OUT_NORMAL,
                 "no image header found from %" PRIx64 " down to %" PRIx64
-                " and no .elf/.debug file in the symbol or executable folders is linked at it;"
-                " try find <addr> <ext> for a byte search\n", addr, image.lowest);
-        return DBG_OK;
+                " and no .elf/.debug file in the symbol or executable folders is linked at it\n",
+                addr, image.lowest);
+        return find_symbol_bytes(dbg, addr);
     }
     if (!image.contains) {
         dbg_out(dbg, DBG_OUT_NORMAL,
                 "%" PRIx64 " is not inside an image: the %s image at %" PRIx64 " ends at %"
                 PRIx64 "\n", addr, image_format_name(image.format), image.base,
                 image.base + image.size);
-        return DBG_OK;
+        return find_symbol_bytes(dbg, addr);
     }
     describe_image(&image, detail, sizeof detail);
-    if (image.linked)
+    symbols = dbg_image_symbol_file(&image);
+    if (symbols && image.linked) {
         dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; ELF linked at its addresses, "
                 "code %" PRIx64 "-%" PRIx64 "%s\n", image.load_name, image.bias, image.base,
                 image.base + image.size, detail);
-    else if (image.name[0])
+        return DBG_OK;
+    }
+    if (symbols) {
         dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; %s image %" PRIx64 "-%" PRIx64
                 "%s\n", image.load_name, image.bias, image_format_name(image.format), image.base,
                 image.base + image.size, detail);
-    else
-        dbg_out(dbg, DBG_OUT_NORMAL,
-                "%s image %" PRIx64 "-%" PRIx64 "%s, but no debug record names it and no file "
-                "in the executable folders matches it\n  load it with: load <file> %" PRIx64 "\n",
-                image_format_name(image.format), image.base, image.base + image.size, detail,
-                image.bias);
-    return DBG_OK;
+        return DBG_OK;
+    }
+    dbg_out(dbg, DBG_OUT_NORMAL,
+            "%s image %" PRIx64 "-%" PRIx64 "%s, with no symbol file of its own%s\n",
+            image_format_name(image.format), image.base, image.base + image.size, detail,
+            image.name[0] ? "" : " and no debug record or matching file to name it");
+    return find_symbol_bytes(dbg, addr);
 }
 
 static dbg_status cmd_find_module(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
@@ -2370,9 +2419,6 @@ static dbg_status cmd_find_module(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN
     uint64_t        len;
     int             count;
     int             files;
-    int             shown;
-    int             pass;
-    int             index;
     dbg_status      status;
 
     (void)arg;
@@ -2416,13 +2462,7 @@ static dbg_status cmd_find_module(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN
     status = dbg_find(dbg, addr, (uint32_t)len, extension, dirs, matches, MAX_FIND_MATCHES,
                       &count, &files);
     if (status == DBG_OK) {
-        shown = count < MAX_FIND_MATCHES ? count : MAX_FIND_MATCHES;
-        for (pass = 0; pass < 2; pass++)
-            for (index = 0; index < shown; index++)
-                if (matches[index].aligned == (pass == 0))
-                    print_find_match(dbg, &matches[index]);
-        if (count > shown)
-            dbg_out(dbg, DBG_OUT_NORMAL, "... %d more\n", count - shown);
+        print_find_matches(dbg, matches, count, MAX_FIND_MATCHES);
         dbg_out(dbg, DBG_OUT_NORMAL, "%d match%s in %d file%s\n", count, count == 1 ? "" : "es",
                 files, files == 1 ? "" : "s");
     }
@@ -2813,6 +2853,82 @@ static dbg_status cmd_path(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintpt
     return DBG_OK;
 }
 
+/* jit [address]: the host code the target's JIT made for a guest address. */
+static dbg_status cmd_jit(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    static const char *const kinds[] = { "", "", "stub" };
+    dbg_jit_block block;
+    dbg_jit_insn *rows;
+    char          addr_text[24];
+    char          host_text[24];
+    char          bytes[32];
+    uint64_t      addr;
+    uint32_t      count;
+    uint32_t      index;
+    uint32_t      byte_index;
+    size_t        pos;
+    dbg_status    status;
+
+    (void)arg;
+    if (cmd_at_end(args)) {
+        if (!dbg_cpu_stopped(dbg, dbg_current_cpu(dbg)))
+            return cmd_fail(args, NULL, "expected an address");
+        addr = dbg_pc(dbg);
+    } else {
+        status = expr_eval(dbg, args, &addr);
+        if (status != DBG_OK)
+            return status;
+        status = arg_end(args);
+        if (status != DBG_OK)
+            return status;
+    }
+    if (!dbg_target_supports(dbg, EM_CMD_JIT)) {
+        dbg_out(dbg, DBG_OUT_NORMAL, "the target answers no JIT queries\n");
+        return DBG_OK;
+    }
+    rows = (dbg_jit_insn *)malloc(DBG_JIT_MAX_INSNS * sizeof *rows);
+    if (!rows)
+        return DBG_E_NOMEM;
+    count = 0;
+    status = dbg_jit_query(dbg, addr, &block, rows, DBG_JIT_MAX_INSNS, &count);
+    if (status != DBG_OK) {
+        free(rows);
+        return status;
+    }
+    hex64(addr_text, sizeof addr_text, addr);
+    if (block.state != EM_JIT_READY) {
+        dbg_out(dbg, DBG_OUT_NORMAL, "%s: %s\n", addr_text,
+                block.state == EM_JIT_PENDING ? "a translator holds this address" :
+                block.state == EM_JIT_STALE ? "the block is gone" : "no host code yet");
+        free(rows);
+        return DBG_OK;
+    }
+    hex64(host_text, sizeof host_text, block.host_addr);
+    hex64(addr_text, sizeof addr_text, block.guest_addr);
+    dbg_out(dbg, DBG_OUT_NORMAL,
+            "host %s, %u bytes (%u before the stubs) <- guest %s, %u bytes, %u instructions%s%s\n",
+            host_text, block.host_size, block.body_size, addr_text, block.guest_size,
+            block.insn_count, block.step ? ", step block" : "",
+            block.fresh ? ", translated for this query" : "");
+    for (index = 0; index < count; index++) {
+        pos = 0;
+        bytes[0] = '\0';
+        for (byte_index = 0; byte_index < rows[index].insn.len && pos + 3 < sizeof bytes;
+             byte_index++)
+            pos += (size_t)snprintf(bytes + pos, sizeof bytes - pos, "%02x",
+                                    rows[index].insn.bytes[byte_index]);
+        hex64(host_text, sizeof host_text, rows[index].insn.addr);
+        if (rows[index].first) {
+            hex64(addr_text, sizeof addr_text, rows[index].guest_addr);
+            dbg_out(dbg, DBG_OUT_NORMAL, "%s:\n", addr_text);
+        }
+        dbg_out(dbg, DBG_OUT_NORMAL, "  %s %-16s %s %s\n", host_text, bytes,
+                rows[index].insn.text, kinds[rows[index].kind]);
+    }
+    free(rows);
+    return DBG_OK;
+}
+
 static dbg_status cmd_help(IN dbg_ctx *dbg, IN cmd_args *args, IN uintptr_t arg);
 
 static const cmd_def commands[] = {
@@ -2845,6 +2961,8 @@ static const cmd_def commands[] = {
     { ".vmstep",     cmd_vm_step_mode, 0,                     0,
       ".vmstep [stay|follow]",      "steps across VM entry / exit stay in the host or guest, "
                                     "or follow the cpu" },
+    { "jit",         cmd_jit,        0,                       CMD_STOPPED,
+      "jit [address]",              "host code the target's JIT made for a guest address" },
     { "u",           cmd_unasm,      0,                       CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_EXEC_NOARG,
       "u [addr] [L count]",         "disassemble" },
     { "ub",          cmd_unasm_back, 0,                       CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_EXEC_NOARG,
@@ -2993,7 +3111,8 @@ static dbg_status cmd_help(IN dbg_ctx *dbg, IN cmd_args *args, IN uintptr_t arg)
             "Breakpoint conditions: bp <addr> \"<dx expr>\" stops when it is true. One that uses\n"
             "  $ret is checked when the call returns: $ret is the return value (typed when\n"
             "  symbols give the prototype), while $argN, parameters and times() are as they\n"
-            "  were at the call; the target stops at the return address.\n"
+            "  were at the call; the target stops at the return address.\n");
+    dbg_out(dbg, DBG_OUT_NORMAL,
             "Guest (VMX): prefix v for the current guest's virtual addresses and registers\n"
             "  (vdb, veb, vu, vub, v?, vr, vk, vbp, !vpte) and !v for its physical addresses\n"
             "  (!vdb, !veb). Stopped in the guest, k and find show the guest, u and ub do\n"

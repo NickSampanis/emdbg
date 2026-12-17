@@ -16,6 +16,7 @@ add_library(dbgeng STATIC
     src/find.c
     src/ids.c
     src/image.c
+    src/jit.c
     src/link.c
     src/pdb.c
     src/pdb_syms.c

@@ -140,6 +140,7 @@ void app_shutdown(app_state *app)
             continue;
         source_free(app->views[cpu]);
         free(app->views[cpu]->code);
+        free(app->views[cpu]->jit_insns);
         free(app->views[cpu]);
         app->views[cpu] = NULL;
     }

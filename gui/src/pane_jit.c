@@ -1,134 +1,154 @@
-/* Guest instructions next to the host code the target's JIT generated for them, grouped
- * by translation block. The protocol has no JIT queries yet, so the pane shows a fixed
- * sample (what QEMU TCG might produce for the fake target's checksum loop) to keep the
- * layout in shape. */
+/* JIT pane: the host code the target's JIT generated for the block that covers the address
+ * the Disassembly pane shows. The rows are the target's own instructions at their own host
+ * addresses; the guest address of each one is the only guest text, in the first column.
+ * The target answers only while it is stopped (dbg_jit_query), and it patches its blocks as
+ * it runs, so the block is fetched again on every stop. Nothing steps here: the host code
+ * runs inside the target's process, not under this debugger. */
 #include "app.h"
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 
-/* One row: a guest instruction and one of the host instructions generated for it.
- * Rows continuing the previous guest instruction have guest_text == NULL. */
-typedef struct jit_row {
-    uint64_t    guest_addr;
-    const char *guest_text;
-    uint64_t    host_addr;
-    const char *host_text;
-} jit_row;
+#define COL_CALL  0xFFFFC080u     /* light blue */
+#define COL_JUMP  0xFF60D0FFu     /* yellow */
+#define COL_RET   0xFF8080FFu     /* light red */
 
-typedef struct jit_block {
-    uint64_t       guest_start;
-    uint32_t       guest_size;
-    uint64_t       host_start;
-    uint32_t       host_size;
-    const jit_row *rows;
-    int            row_count;
-} jit_block;
-
-static const jit_row tb0_rows[] = {
-    { 0x401000, "xor eax, eax",   0x7f3a0f00, "xor ebp, ebp" },
-    { 0x401000, NULL,             0x7f3a0f02, "mov [r14+0x00], rbp" },
-    { 0x401002, "test esi, esi",  0x7f3a0f06, "mov r12d, [r14+0x30]" },
-    { 0x401002, NULL,             0x7f3a0f0a, "test r12d, r12d" },
-    { 0x401004, "je 0x401017",    0x7f3a0f0d, "je 0x7f3a0f1a" },
-    { 0x401004, NULL,             0x7f3a0f13, "jmp 0x7f3a0f30          ; goto_tb 0x401006" },
-    { 0x401004, NULL,             0x7f3a0f1a, "mov qword [r14+0x80], 0x401017" },
-    { 0x401004, NULL,             0x7f3a0f25, "jmp 0x7f3a0018          ; exit_tb" },
-};
-
-static const jit_row tb1_rows[] = {
-    { 0x401008, "movzx edx, byte ptr [rdi+rcx]", 0x7f3a1000, "mov rbx, [r14+0x38]" },
-    { 0x401008, NULL,                            0x7f3a1004, "add rbx, [r14+0x08]" },
-    { 0x401008, NULL,                            0x7f3a1008, "movzx ebx, byte [rbx]   ; softmmu fast path" },
-    { 0x401008, NULL,                            0x7f3a100b, "mov [r14+0x10], rbx" },
-    { 0x40100C, "add eax, eax",                  0x7f3a100f, "mov ebp, [r14+0x00]" },
-    { 0x40100C, NULL,                            0x7f3a1013, "add ebp, ebp" },
-    { 0x40100E, "xor eax, edx",                  0x7f3a1015, "xor ebp, ebx" },
-    { 0x40100E, NULL,                            0x7f3a1017, "mov [r14+0x00], rbp" },
-    { 0x401010, "inc rcx",                       0x7f3a101b, "mov r12, [r14+0x08]" },
-    { 0x401010, NULL,                            0x7f3a101f, "inc r12" },
-    { 0x401010, NULL,                            0x7f3a1022, "mov [r14+0x08], r12" },
-    { 0x401013, "cmp esi, ecx",                  0x7f3a1026, "mov r13d, [r14+0x30]" },
-    { 0x401013, NULL,                            0x7f3a102a, "cmp r13d, r12d" },
-    { 0x401015, "jne 0x401008",                  0x7f3a102d, "jne 0x7f3a1000          ; chained to self" },
-    { 0x401015, NULL,                            0x7f3a1033, "mov qword [r14+0x80], 0x401017" },
-    { 0x401015, NULL,                            0x7f3a103e, "jmp 0x7f3a0018          ; exit_tb" },
-};
-
-static const jit_block sample_blocks[] = {
-    { 0x401000, 6,  0x7f3a0f00, 0x2a, tb0_rows, (int)(sizeof tb0_rows / sizeof tb0_rows[0]) },
-    { 0x401008, 15, 0x7f3a1000, 0x43, tb1_rows, (int)(sizeof tb1_rows / sizeof tb1_rows[0]) },
-};
-
-static void block_header(const jit_block *b)
+static ImU32 flow_color(uint8_t flow)
 {
-    char text[128];
-
-    snprintf(text, sizeof text,
-             "TB 0x%" PRIX64 "  (guest %" PRIu32 " bytes -> host 0x%" PRIX64 ", %" PRIu32 " bytes)",
-             b->guest_start, b->guest_size, b->host_start, b->host_size);
-    igSeparatorText(text);
+    switch (flow) {
+    case DBG_FLOW_CALL:
+    case DBG_FLOW_INT:
+    case DBG_FLOW_SYSCALL: return COL_CALL;
+    case DBG_FLOW_JMP:
+    case DBG_FLOW_JCC:     return COL_JUMP;
+    case DBG_FLOW_RET:     return COL_RET;
+    }
+    return igGetColorU32_Col(ImGuiCol_Text, 1.0f);
 }
 
-static void block_table(cpu_view *view, const jit_block *b, int block_index, uint64_t pc)
+static const char *state_text(uint8_t state)
 {
-    ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit;
-    const jit_row  *r;
-    bool            first;
-    char            addr[24];
-    int             i;
-
-    igPushID_Int(block_index);
-    if (igBeginTable("tb", 4, flags, v2(0, 0), 0)) {
-        igTableSetupColumn("guest addr", ImGuiTableColumnFlags_WidthFixed, 0, 0);
-        igTableSetupColumn("guest insn", ImGuiTableColumnFlags_WidthFixed, 0, 0);
-        igTableSetupColumn("host addr", ImGuiTableColumnFlags_WidthFixed, 0, 0);
-        igTableSetupColumn("host insns", ImGuiTableColumnFlags_WidthStretch, 0, 0);
-        if (block_index == 0)
-            igTableHeadersRow();
-
-        for (i = 0; i < b->row_count; i++) {
-            r     = &b->rows[i];
-            first = r->guest_text != NULL;
-
-            igTableNextRow(0, 0);
-            if (r->guest_addr == pc)
-                igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_PC_BG, -1);
-
-            igTableSetColumnIndex(0);
-            igPushID_Int(i);
-            snprintf(addr, sizeof addr, "0x%" PRIX64 "##g", r->guest_addr);
-            /* Continuation rows keep a (transparent) label so the whole row
-             * stays clickable. */
-            igPushStyleColor_U32(ImGuiCol_Text, first ? COL_ADDR : 0);
-            if (igSelectable_Bool(addr, r->guest_addr == view->selected,
-                                  ImGuiSelectableFlags_SpanAllColumns, v2(0, 0)))
-                view_select(view, r->guest_addr, PANE_JIT);
-            igPopStyleColor(1);
-            igPopID();
-
-            if ((view->scroll_mask & PANE_JIT) && first && r->guest_addr == view->selected)
-                igSetScrollHereY(0.3f);
-
-            igTableSetColumnIndex(1);
-            if (first)
-                igTextUnformatted(r->guest_text, NULL);
-
-            snprintf(addr, sizeof addr, "0x%" PRIX64, r->host_addr);
-            igTableSetColumnIndex(2);
-            text_col(COL_DIM, addr);
-            igTableSetColumnIndex(3);
-            igTextUnformatted(r->host_text, NULL);
-        }
-        igEndTable();
+    switch (state) {
+    case EM_JIT_NONE:    return "no host code for this address yet";
+    case EM_JIT_PENDING: return "a translator holds this address";
+    case EM_JIT_STALE:   return "the block for this address is gone";
     }
+    return "";
+}
+
+/* The guest address the pane follows: the selection, or the pc. */
+static uint64_t jit_target(const cpu_view *view)
+{
+    if (view->selected)
+        return view->selected;
+    return view->have_last ? view->pc : 0;
+}
+
+static void jit_fetch(app_state *app, cpu_view *view, uint64_t addr)
+{
+    if (!view->jit_insns) {
+        view->jit_insns = malloc(DBG_JIT_MAX_INSNS * sizeof *view->jit_insns);
+        if (!view->jit_insns) {
+            view->jit_status = DBG_E_NOMEM;
+            return;
+        }
+    }
+    view->jit_addr = addr;
+    view->jit_stop = app->stop_count;
+    view->jit_count = 0;
+    view->jit_status = dbg_jit_query(app->dbg, addr, &view->jit_block, view->jit_insns,
+                                     DBG_JIT_MAX_INSNS, &view->jit_count);
+}
+
+static void jit_header(const cpu_view *view)
+{
+    const dbg_jit_block *block;
+    char                 text[224];
+
+    block = &view->jit_block;
+    snprintf(text, sizeof text,
+             "host %016" PRIX64 "  %" PRIu32 " bytes  <-  guest %016" PRIX64 "  %" PRIu32
+             " bytes, %" PRIu32 " instructions%s",
+             block->host_addr, block->host_size, block->guest_addr, block->guest_size,
+             block->insn_count, block->step ? "  [step block]" : "");
+    text_col(COL_HEADER, text);
+    if (block->step && block->fresh)
+        igTextDisabled("The target translated this block for the pane, as one step: it runs "
+                       "the next step.");
+    else if (block->step)
+        igTextDisabled("The target is stepping, so it translated one guest instruction only.");
+    else if (block->fresh)
+        igTextDisabled("The target had no block here yet and translated this one for the pane.");
+}
+
+/* The row covers a guest address: its own, or one of several that the target folded into
+ * the same host code. */
+static bool row_holds(const dbg_jit_insn *row, uint64_t addr)
+{
+    if (row->kind != DBG_JIT_INSN || !addr)
+        return false;
+    return addr >= row->guest_addr && addr <= row->guest_last;
+}
+
+/* One host instruction. A row of the guest instruction at the pc gets the pc background and
+ * the arrow; the tail rows (exit and helper stubs) belong to no guest instruction. */
+static void draw_row(cpu_view *view, uint32_t i, uint64_t guest_pc, float line_h)
+{
+    const dbg_jit_insn *row;
+    ImVec2              rmin;
+    char                text[48];
+    bool                selected;
+    bool                is_pc;
+    uint32_t            k;
+    int                 n;
+
+    row = &view->jit_insns[i];
+    selected = row_holds(row, view->selected);
+    is_pc = row_holds(row, guest_pc);
+    igTableNextRow(0, 0);
+    if (is_pc)
+        igTableSetBgColor(ImGuiTableBgTarget_RowBg1, COL_PC_BG, -1);
+
+    igTableSetColumnIndex(0);
+    igPushID_Int((int)i);
+    if (igSelectable_Bool("##row", selected, ImGuiSelectableFlags_SpanAllColumns, v2(0, 0)) &&
+        row->kind == DBG_JIT_INSN)
+        view_select(view, row->guest_addr, PANE_JIT);
     igPopID();
+    rmin = igGetItemRectMin();
+    if (is_pc && row->first)
+        app_draw_pc_arrow(rmin, line_h);
+    if ((view->scroll_mask & PANE_JIT) && selected && row->first)
+        igSetScrollHereY(0.3f);
+
+    snprintf(text, sizeof text, "%016" PRIX64, row->insn.addr);
+    igTableSetColumnIndex(1);
+    text_col(COL_ADDR, text);
+
+    n = 0;
+    for (k = 0; k < row->insn.len && n + 4 < (int)sizeof text; k++)
+        n += snprintf(text + n, sizeof text - (size_t)n, "%02X ", row->insn.bytes[k]);
+    text[n] = '\0';
+    igTableSetColumnIndex(2);
+    text_col(COL_DIM, text);
+
+    igTableSetColumnIndex(3);
+    if (row->insn.valid && row->kind == DBG_JIT_INSN)
+        syntax_asm_draw(row->insn.text, flow_color(row->insn.flow));
+    else
+        text_col(COL_DIM, row->insn.text);
 }
 
 void pane_jit(app_state *app, cpu_view *view)
 {
-    uint64_t pc;
-    int      i;
+    ImGuiTableFlags flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+                            ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV |
+                            ImGuiTableFlags_SizingFixedFit;
+    uint64_t        addr;
+    uint64_t        guest_pc;
+    float           line_h;
+    uint32_t        i;
 
     if (!app->show_jit)
         return;
@@ -137,20 +157,58 @@ void pane_jit(app_state *app, cpu_view *view)
         view->scroll_mask &= ~PANE_JIT;
         return;
     }
-
-    pc = view->have_last ? view->pc : 0;
-    if (app->dbg && dbg_target_has_jit(app->dbg))
-        igTextDisabled("The target has a JIT, but dbgeng cannot query it yet. Sample data:");
-    else
-        igTextDisabled("Sample data: the target reports no JIT, and JIT queries are not in "
-                       "the protocol yet.");
-
-    igBeginChild_Str("blocks", v2(0, 0), 0, 0);
-    for (i = 0; i < (int)(sizeof sample_blocks / sizeof sample_blocks[0]); i++) {
-        block_header(&sample_blocks[i]);
-        block_table(view, &sample_blocks[i], i, pc);
+    if (view_unavailable(app, view)) {
+        igEnd();
+        view->scroll_mask &= ~PANE_JIT;
+        return;
     }
-    igEndChild();
+    if (!app->dbg || !dbg_target_supports(app->dbg, EM_CMD_JIT)) {
+        igTextDisabled(app->dbg && dbg_target_has_jit(app->dbg)
+                           ? "The target has a JIT, but it does not answer JIT queries."
+                           : "The target has no JIT.");
+        igEnd();
+        view->scroll_mask &= ~PANE_JIT;
+        return;
+    }
+
+    addr = jit_target(view);
+    if (!addr) {
+        igTextDisabled("No address is selected.");
+        igEnd();
+        view->scroll_mask &= ~PANE_JIT;
+        return;
+    }
+    if (view->jit_stop != app->stop_count || view->jit_addr != addr)
+        jit_fetch(app, view, addr);
+
+    if (view->jit_status != DBG_OK) {
+        igTextDisabled("Cannot read the host code: %s.", dbg_status_str(view->jit_status));
+        igEnd();
+        view->scroll_mask &= ~PANE_JIT;
+        return;
+    }
+    if (view->jit_block.state != EM_JIT_READY || !view->jit_count) {
+        igTextDisabled("%016" PRIX64 ": %s.", addr, state_text(view->jit_block.state));
+        igEnd();
+        view->scroll_mask &= ~PANE_JIT;
+        return;
+    }
+
+    jit_header(view);
+    guest_pc = view->have_last ? view->pc : 0;
+    if (igBeginTable("jit", 4, flags, v2(0, 0), 0)) {
+        line_h = igGetTextLineHeight();
+        igTableSetupScrollFreeze(0, 1);
+        igTableSetupColumn("", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize,
+                           line_h, 0);
+        igTableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed, 0, 0);
+        igTableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthFixed, 0, 0);
+        igTableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch, 0, 0);
+        igTableHeadersRow();
+        for (i = 0; i < view->jit_count; i++)
+            draw_row(view, i, guest_pc, line_h);
+        igEndTable();
+    }
     view->scroll_mask &= ~PANE_JIT;
     igEnd();
 }

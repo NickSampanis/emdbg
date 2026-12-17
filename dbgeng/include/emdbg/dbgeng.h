@@ -173,6 +173,43 @@ dbg_status  dbg_disasm(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_insn *insn
 dbg_status  dbg_disasm_back(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_insn *insns,
                             IN uint32_t max, OUT uint32_t *count, OPT_OUT bool *exact);
 
+/* JIT: the host code a translating target generated for a guest address (EM_CMD_JIT). The
+ * rows are host instructions, each tagged with the guest instruction it came from. */
+#define DBG_JIT_MAX_INSNS 512
+#define DBG_JIT_MAX_MAP   256
+#define DBG_JIT_MAX_CODE  8192
+
+typedef enum dbg_jit_kind {
+    DBG_JIT_PROLOG,      /* host code before the first guest instruction */
+    DBG_JIT_INSN,        /* host code of one guest instruction */
+    DBG_JIT_TAIL,        /* exit stubs and the block's other tail code */
+} dbg_jit_kind;
+
+typedef struct dbg_jit_insn {
+    dbg_insn insn;       /* the host instruction, decoded for the host's own mode */
+    uint64_t guest_addr; /* the guest instruction it belongs to, 0 outside DBG_JIT_INSN */
+    uint64_t guest_last; /* the last one, when several share this host code (folded) */
+    uint8_t  kind;       /* dbg_jit_kind */
+    bool     first;      /* the first host instruction of that guest code */
+} dbg_jit_insn;
+
+typedef struct dbg_jit_block {
+    uint64_t host_addr;
+    uint64_t guest_addr;
+    uint32_t host_size;
+    uint32_t body_size;
+    uint32_t guest_size;
+    uint32_t insn_count;
+    uint32_t xlate_flags;
+    uint8_t  state;      /* em_jit_state */
+    uint8_t  host_bits;
+    bool     step;       /* the block holds one guest instruction, for stepping */
+    bool     fresh;      /* the target translated it to answer this query */
+} dbg_jit_block;
+
+dbg_status  dbg_jit_query(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_jit_block *block,
+                          OUT dbg_jit_insn *insns, IN uint32_t max, OUT uint32_t *count);
+
 dbg_status  dbg_step_over(IN OUT dbg_ctx *dbg);
 dbg_status  dbg_step_out(IN OUT dbg_ctx *dbg);
 dbg_status  dbg_step_line(IN OUT dbg_ctx *dbg, IN bool into);
@@ -317,6 +354,9 @@ typedef struct dbg_find_match {
 dbg_status  dbg_find(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint32_t len,
                      IN const char *extension, OPT_IN const char *dirs, OUT dbg_find_match *matches,
                      IN int max, OUT int *count, OUT int *files_searched);
+dbg_status  dbg_find_symbols(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint32_t len,
+                             OPT_IN const char *dirs, OUT dbg_find_match *matches, IN int max,
+                             OUT int *count, OUT int *files_searched);
 
 typedef enum dbg_image_format {
     DBG_IMAGE_NONE,

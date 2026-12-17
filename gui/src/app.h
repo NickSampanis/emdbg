@@ -104,6 +104,15 @@ typedef struct cpu_view {
     float       code_row_h;        /* row height and scroll of the last draw */
     float       code_scroll_y;
 
+    /* JIT pane: the host code of the translation block that covers jit_addr, fetched again
+     * on every stop, because the target patches and frees its blocks as it runs. */
+    uint64_t      jit_addr;
+    uint32_t      jit_stop;        /* app->stop_count of the fetch, 0 = never */
+    dbg_jit_block jit_block;
+    dbg_jit_insn *jit_insns;       /* DBG_JIT_MAX_INSNS entries, allocated on first use */
+    uint32_t      jit_count;
+    dbg_status    jit_status;
+
     int         sel_reg;           /* selected row in the registers pane, -1 = none */
 
     /* VMX state at the last refresh (targets that report it). in_guest: the processor
