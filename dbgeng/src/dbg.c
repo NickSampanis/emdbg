@@ -792,6 +792,7 @@ dbg_status guest_prepare(IN OUT dbg_ctx *dbg)
         guest->status = DBG_E_NO_VMX_STATE;
         return guest->status;
     }
+    guest->vmx_on = (vmx.valid & EM_VMX_V_STATE) && (vmx.flags & EM_VMX_F_ON);
     guest->non_root = (vmx.valid & EM_VMX_V_STATE) && (vmx.flags & EM_VMX_F_NON_ROOT);
     if (vmx.valid & EM_VMX_V_HOST) {
         host_efer = vmx.host_efer;
@@ -1109,6 +1110,14 @@ bool vmx_non_root(IN OUT dbg_ctx *dbg)
         return false;
     guest_prepare(dbg);
     return dbg->guest.ready && dbg->guest.non_root;
+}
+
+bool vmx_on(IN OUT dbg_ctx *dbg)
+{
+    if (!(dbg->target.regblocks & EM_RB_BIT(EM_RB_X86_VMX)) || !dbg_cpu_stopped(dbg, dbg->cpu))
+        return false;
+    guest_prepare(dbg);
+    return dbg->guest.ready && dbg->guest.vmx_on;
 }
 
 static void host_site(IN uint8_t space, IN uint64_t addr, OUT bp_site *site)

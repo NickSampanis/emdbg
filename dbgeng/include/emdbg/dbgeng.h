@@ -244,7 +244,7 @@ dbg_status    dbg_bp_set_condition(IN OUT dbg_ctx *dbg, IN uint32_t id, OPT_IN c
 
 int           dbg_bp_count(IN const dbg_ctx *dbg);
 const dbg_bp *dbg_bp_get(IN const dbg_ctx *dbg, IN int index);
-const dbg_bp *dbg_bp_find(IN const dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type);
+const dbg_bp *dbg_bp_find(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type);
 const char   *dbg_bp_where(IN const dbg_ctx *dbg, IN uint32_t id);
 const char   *dbg_bp_pending(IN const dbg_bp *bp);
 
@@ -255,6 +255,7 @@ dbg_status  dbg_vmx_state(IN OUT dbg_ctx *dbg, OUT em_x86_vmx *vmx);
 typedef enum dbg_space {
     DBG_SPACE_HOST,
     DBG_SPACE_GUEST,
+    DBG_SPACE_ANY,       /* VMX is off: the breakpoint stops the host and a later guest */
 } dbg_space;
 
 void        dbg_set_space(IN OUT dbg_ctx *dbg, IN dbg_space space);

@@ -34,6 +34,7 @@ typedef struct guest_state {
     xlate_paging paging;
     xlate_ept    ept;
     bool         use_ept;
+    bool         vmx_on;
     bool         non_root;
     bool         host_valid;
     xlate_paging host_paging;
@@ -634,6 +635,7 @@ const em_x86_regs *space_regs(IN const dbg_ctx *dbg);
 uint64_t   space_pc(IN const dbg_ctx *dbg);
 bool       guest_reg_missing(IN const dbg_ctx *dbg, IN uint16_t offset);
 bool       vmx_non_root(IN OUT dbg_ctx *dbg);
+bool       vmx_on(IN OUT dbg_ctx *dbg);
 uint64_t   space_eptp(IN OUT dbg_ctx *dbg);
 dbg_status space_translate(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t addr,
                            OUT uint64_t *hpa);
@@ -649,7 +651,7 @@ dbg_status dbg_finish(IN OUT dbg_ctx *dbg, IN dbg_status status);
 
 dbg_status bp_unplant(IN OUT dbg_ctx *dbg, IN OUT bp_entry *entry);
 
-bp_entry  *bp_find(IN const dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type);
+bp_entry  *bp_find(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type);
 bp_entry  *bp_find_space(IN const dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type,
                          IN uint8_t space);
 void       bp_hide(IN const dbg_ctx *dbg, IN const bp_site *site, IN OUT uint8_t *buf,

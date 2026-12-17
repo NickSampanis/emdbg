@@ -45,20 +45,41 @@ static bp_entry *bp_by_id(IN dbg_ctx *dbg, IN uint32_t id)
     return index < 0 ? NULL : &dbg->bps[index];
 }
 
+/* A breakpoint of the any space belongs to the host and to every guest, so it answers a
+ * lookup for either one. */
+static bool space_overlaps(IN uint8_t left, IN uint8_t right)
+{
+    return left == right || left == DBG_SPACE_ANY || right == DBG_SPACE_ANY;
+}
+
+/* The space a breakpoint set now belongs to: the guest when the command asks for it with
+ * the v prefix, the host and every guest while VMX is off, and otherwise the space the
+ * processor executes in, so bp in non-root belongs to the guest. */
+static uint8_t bp_space_now(IN OUT dbg_ctx *dbg)
+{
+    if (dbg->space == DBG_SPACE_GUEST)
+        return DBG_SPACE_GUEST;
+    if (!(dbg->target.regblocks & EM_RB_BIT(EM_RB_X86_VMX)))
+        return DBG_SPACE_HOST;
+    if (vmx_on(dbg))
+        return (uint8_t)dbg_exec_space(dbg);
+    return DBG_SPACE_ANY;
+}
+
 bp_entry *bp_find_space(IN const dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type, IN uint8_t space)
 {
     int index;
 
     for (index = lower_bound(dbg, addr);
          index < dbg->bp_count && dbg->bps[index].pub.addr == addr; index++)
-        if (dbg->bps[index].pub.type == type && dbg->bps[index].pub.space == space)
+        if (dbg->bps[index].pub.type == type && space_overlaps(dbg->bps[index].pub.space, space))
             return &dbg->bps[index];
     return NULL;
 }
 
-bp_entry *bp_find(IN const dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type)
+bp_entry *bp_find(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type)
 {
-    return bp_find_space(dbg, addr, type, dbg->space);
+    return bp_find_space(dbg, addr, type, bp_space_now(dbg));
 }
 
 static bool cpu_self_or_all(IN const bp_entry *entry, IN uint16_t cpu)
@@ -91,7 +112,7 @@ static bp_entry *site_planted_space(IN dbg_ctx *dbg, IN uint64_t addr, IN uint8_
 
     for (index = 0; index < BP_RET_SITES; index++)
         if (dbg->ret_sites[index].pub.planted && dbg->ret_sites[index].pub.addr == addr &&
-            dbg->ret_sites[index].pub.space == space)
+            space_overlaps(dbg->ret_sites[index].pub.space, space))
             return &dbg->ret_sites[index];
     return NULL;
 }
@@ -109,7 +130,8 @@ static bp_entry *temp_planted_space(IN dbg_ctx *dbg, IN uint64_t addr, IN uint8_
     bp_entry *temp;
 
     temp = &dbg->temp_bp;
-    return temp->pub.planted && temp->pub.addr == addr && temp->pub.space == space ? temp : NULL;
+    return temp->pub.planted && temp->pub.addr == addr &&
+           space_overlaps(temp->pub.space, space) ? temp : NULL;
 }
 
 /* Breakpoints of the space the cpu executes in: the guest's in non-root. */
@@ -132,6 +154,8 @@ static bp_entry *site_planted_at(IN OUT dbg_ctx *dbg, IN uint64_t addr)
  * without VMX), guest ones in non-root, in their VM when they were set with an EPTP. */
 static bool space_matches(IN OUT dbg_ctx *dbg, IN const bp_entry *entry)
 {
+    if (entry->pub.space == DBG_SPACE_ANY)
+        return true;
     if (entry->pub.space != dbg_exec_space(dbg))
         return false;
     return entry->pub.space != DBG_SPACE_GUEST || !entry->eptp || space_eptp(dbg) == entry->eptp;
@@ -279,7 +303,7 @@ static bp_entry *soft_shared(IN dbg_ctx *dbg, IN const bp_entry *entry)
         other = all_entry(dbg, index);
         if (other != entry && other->pub.planted && other->impl == BP_IMPL_SOFT &&
             other->pub.type == EM_BP_EXEC && other->pub.addr == entry->pub.addr &&
-            other->pub.space == entry->pub.space)
+            space_overlaps(other->pub.space, entry->pub.space))
             return other;
     }
     return NULL;
@@ -559,7 +583,8 @@ static bool soft_offset(IN const bp_entry *entry, IN const bp_site *site, IN uin
         *offset = (uint32_t)(entry->soft_hpa - site->hpa);
         return true;
     }
-    if (!site->virt || entry->pub.space != site->space || entry->pub.addr < site->addr ||
+    if (!site->virt || !space_overlaps(entry->pub.space, site->space) ||
+        entry->pub.addr < site->addr ||
         entry->pub.addr - site->addr >= len)
         return false;
     *offset = (uint32_t)(entry->pub.addr - site->addr);
@@ -1195,7 +1220,7 @@ dbg_status dbg_bp_add_cpu(IN OUT dbg_ctx *dbg, IN uint8_t type, IN uint64_t addr
     entry->pub.len = len;
     entry->pub.enabled = true;
     entry->pub.cpu = cpu;
-    entry->pub.space = dbg->space;
+    entry->pub.space = bp_space_now(dbg);
     dbg->bp_count++;
     if (id)
         *id = entry->pub.id;
@@ -1291,7 +1316,7 @@ const dbg_bp *dbg_bp_get(IN const dbg_ctx *dbg, IN int index)
     return index >= 0 && index < dbg->bp_count ? &dbg->bps[index].pub : NULL;
 }
 
-const dbg_bp *dbg_bp_find(IN const dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type)
+const dbg_bp *dbg_bp_find(IN OUT dbg_ctx *dbg, IN uint64_t addr, IN uint8_t type)
 {
     bp_entry *entry;
 

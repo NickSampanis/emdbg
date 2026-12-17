@@ -591,6 +591,10 @@ static void space_note(IN const dbg_bp *bp, OUT char *buf, IN size_t cap)
         snprintf(buf, cap, " guest, pending: %s", pending);
     else if (bp->space == DBG_SPACE_GUEST)
         snprintf(buf, cap, " guest");
+    else if (bp->space == DBG_SPACE_ANY && pending)
+        snprintf(buf, cap, " host and guest, pending: %s", pending);
+    else if (bp->space == DBG_SPACE_ANY)
+        snprintf(buf, cap, " host and guest");
     else if (pending)
         snprintf(buf, cap, " pending: %s", pending);
     else
