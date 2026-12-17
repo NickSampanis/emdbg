@@ -41,9 +41,17 @@ enum {
     CMD_RUN        = 1 << 3,
     CMD_CPU_FILTER = 1 << 4,
     CMD_VM         = 1 << 5,
-    CMD_EXEC_CTX   = 1 << 6,
-    CMD_EXEC_NOARG = 1 << 7,
+    CMD_HOST       = 1 << 6,
+    CMD_PC_DEFAULT = 1 << 7,
 };
+
+/* Which address space a command works on: with no prefix the one the processor executes
+ * in, so every command means the guest at a guest stop. */
+typedef enum cmd_space_mode {
+    CMD_SPACE_AUTO,
+    CMD_SPACE_GUEST,
+    CMD_SPACE_HOST,
+} cmd_space_mode;
 
 typedef dbg_status (*cmd_fn)(IN dbg_ctx *dbg, IN cmd_args *args, IN uintptr_t arg);
 
@@ -2967,14 +2975,14 @@ static const cmd_def commands[] = {
                                     "or follow the cpu" },
     { "jit",         cmd_jit,        0,                       CMD_STOPPED,
       "jit [address]",              "host code the target's JIT made for a guest address" },
-    { "u",           cmd_unasm,      0,                       CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_EXEC_NOARG,
+    { "u",           cmd_unasm,      0,                       CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_HOST | CMD_PC_DEFAULT,
       "u [addr] [L count]",         "disassemble" },
-    { "ub",          cmd_unasm_back, 0,                       CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_EXEC_NOARG,
+    { "ub",          cmd_unasm_back, 0,                       CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_HOST | CMD_PC_DEFAULT,
       "ub [addr] [L count]",        "disassemble the instructions before addr (pc); uses "
                                     "symbols / .pdata to find where they start" },
     { "pause",       cmd_pause,      0,                       CMD_TARGET,
       "pause",                      "pause the running target" },
-    { "bp",          cmd_bp,         0,                       CMD_CPU_FILTER | CMD_VM,
+    { "bp",          cmd_bp,         0,                       CMD_CPU_FILTER | CMD_VM | CMD_HOST,
       "bp <addr> [\"cond\"]",        "add an execute breakpoint (~<n> bp: only processor n "
                                     "stops); it stops only when the dx condition is true" },
     { "ba",          cmd_ba,         0,                       CMD_CPU_FILTER,
@@ -2989,49 +2997,49 @@ static const cmd_def commands[] = {
       "be <n...|*>",                "enable breakpoints" },
     { "r",           cmd_reg,        0,                       CMD_STOPPED | CMD_VM,
       "r [reg[=expr]]",             "show registers (of the .frame frame), or set one" },
-    { "db",          cmd_dump,       MEM_ARG(1, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT | CMD_VM,
+    { "db",          cmd_dump,       MEM_ARG(1, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_HOST,
       "db [range]",                 "dump bytes" },
-    { "dw",          cmd_dump,       MEM_ARG(2, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT | CMD_VM,
+    { "dw",          cmd_dump,       MEM_ARG(2, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_HOST,
       "dw [range]",                 "dump words" },
-    { "dd",          cmd_dump,       MEM_ARG(4, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT | CMD_VM,
+    { "dd",          cmd_dump,       MEM_ARG(4, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_HOST,
       "dd [range]",                 "dump dwords" },
-    { "dq",          cmd_dump,       MEM_ARG(8, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT | CMD_VM,
+    { "dq",          cmd_dump,       MEM_ARG(8, FMT_HEX, 0),     CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_HOST,
       "dq [range]",                 "dump qwords" },
-    { "da",          cmd_dump,       MEM_ARG(1, FMT_ASCII, 0),   CMD_TARGET | CMD_VM,
+    { "da",          cmd_dump,       MEM_ARG(1, FMT_ASCII, 0),   CMD_TARGET | CMD_VM | CMD_HOST,
       "da [range]",                 "dump an ASCII string" },
-    { "du",          cmd_dump,       MEM_ARG(2, FMT_UNICODE, 0), CMD_TARGET | CMD_VM,
+    { "du",          cmd_dump,       MEM_ARG(2, FMT_UNICODE, 0), CMD_TARGET | CMD_VM | CMD_HOST,
       "du [range]",                 "dump a UTF-16 string" },
-    { "!db",         cmd_dump,       MEM_ARG(1, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT | CMD_VM,
+    { "!db",         cmd_dump,       MEM_ARG(1, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_HOST,
       "!db [range]",                "dump bytes at a physical address" },
-    { "!dw",         cmd_dump,       MEM_ARG(2, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT | CMD_VM,
+    { "!dw",         cmd_dump,       MEM_ARG(2, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_HOST,
       "!dw [range]",                "dump words at a physical address" },
-    { "!dd",         cmd_dump,       MEM_ARG(4, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT | CMD_VM,
+    { "!dd",         cmd_dump,       MEM_ARG(4, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_HOST,
       "!dd [range]",                "dump dwords at a physical address" },
-    { "!dq",         cmd_dump,       MEM_ARG(8, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT | CMD_VM,
+    { "!dq",         cmd_dump,       MEM_ARG(8, FMT_HEX, 1),     CMD_TARGET | CMD_REPEAT | CMD_VM | CMD_HOST,
       "!dq [range]",                "dump qwords at a physical address" },
-    { "eb",          cmd_edit,       MEM_ARG(1, FMT_HEX, 0),     CMD_TARGET | CMD_VM,
+    { "eb",          cmd_edit,       MEM_ARG(1, FMT_HEX, 0),     CMD_TARGET | CMD_VM | CMD_HOST,
       "eb <addr> <values>",         "write bytes" },
-    { "ew",          cmd_edit,       MEM_ARG(2, FMT_HEX, 0),     CMD_TARGET | CMD_VM,
+    { "ew",          cmd_edit,       MEM_ARG(2, FMT_HEX, 0),     CMD_TARGET | CMD_VM | CMD_HOST,
       "ew <addr> <values>",         "write words" },
-    { "ed",          cmd_edit,       MEM_ARG(4, FMT_HEX, 0),     CMD_TARGET | CMD_VM,
+    { "ed",          cmd_edit,       MEM_ARG(4, FMT_HEX, 0),     CMD_TARGET | CMD_VM | CMD_HOST,
       "ed <addr> <values>",         "write dwords" },
-    { "eq",          cmd_edit,       MEM_ARG(8, FMT_HEX, 0),     CMD_TARGET | CMD_VM,
+    { "eq",          cmd_edit,       MEM_ARG(8, FMT_HEX, 0),     CMD_TARGET | CMD_VM | CMD_HOST,
       "eq <addr> <values>",         "write qwords" },
-    { "!eb",         cmd_edit,       MEM_ARG(1, FMT_HEX, 1),     CMD_TARGET | CMD_VM,
+    { "!eb",         cmd_edit,       MEM_ARG(1, FMT_HEX, 1),     CMD_TARGET | CMD_VM | CMD_HOST,
       "!eb <addr> <values>",        "write bytes at a physical address" },
-    { "!ew",         cmd_edit,       MEM_ARG(2, FMT_HEX, 1),     CMD_TARGET | CMD_VM,
+    { "!ew",         cmd_edit,       MEM_ARG(2, FMT_HEX, 1),     CMD_TARGET | CMD_VM | CMD_HOST,
       "!ew <addr> <values>",        "write words at a physical address" },
-    { "!ed",         cmd_edit,       MEM_ARG(4, FMT_HEX, 1),     CMD_TARGET | CMD_VM,
+    { "!ed",         cmd_edit,       MEM_ARG(4, FMT_HEX, 1),     CMD_TARGET | CMD_VM | CMD_HOST,
       "!ed <addr> <values>",        "write dwords at a physical address" },
-    { "!eq",         cmd_edit,       MEM_ARG(8, FMT_HEX, 1),     CMD_TARGET | CMD_VM,
+    { "!eq",         cmd_edit,       MEM_ARG(8, FMT_HEX, 1),     CMD_TARGET | CMD_VM | CMD_HOST,
       "!eq <addr> <values>",        "write qwords at a physical address" },
-    { "!pte",        cmd_pte,        0,                       CMD_STOPPED | CMD_VM,
+    { "!pte",        cmd_pte,        0,                       CMD_STOPPED | CMD_VM | CMD_HOST,
       "!pte <addr>",                "walk the page tables for a virtual address, every level" },
     { "!ept",        cmd_ept,        0,                       CMD_STOPPED,
       "!ept <gpa> [eptp]",          "walk the EPT (the current VMCS's, or eptp) for a guest-physical address" },
     { "!idt",        cmd_idt,        0,                       CMD_STOPPED,
       "!idt [vector]",              "interrupt table in the cpu's mode, with handler symbols" },
-    { "?",           cmd_eval,       0,                       CMD_VM,
+    { "?",           cmd_eval,       0,                       CMD_VM | CMD_HOST,
       "? <expr>",                   "evaluate an expression" },
     { ".connect",    cmd_connect,    0,                       0,
       ".connect [host[:port]]",     "connect to a stub (default 127.0.0.1:4242)" },
@@ -3052,11 +3060,11 @@ static const cmd_def commands[] = {
       ".cc [module] [conv|auto]",   "calling convention $argN assumes, for all code or a module" },
     { "ln",          cmd_ln,         0,                       0,
       "ln [addr]",                  "nearest symbol and source line" },
-    { "k",           cmd_stack,      STACK_PLAIN,             CMD_STOPPED | CMD_VM | CMD_EXEC_CTX,
+    { "k",           cmd_stack,      STACK_PLAIN,             CMD_STOPPED | CMD_VM,
       "k [frames]",                 "call stack: Child-SP, return address, call site" },
-    { "kc",          cmd_stack,      STACK_CALLS,             CMD_STOPPED | CMD_VM | CMD_EXEC_CTX,
+    { "kc",          cmd_stack,      STACK_CALLS,             CMD_STOPPED | CMD_VM,
       "kc [frames]",                "call stack: call sites only" },
-    { "kv",          cmd_stack,      STACK_VERBOSE,           CMD_STOPPED | CMD_VM | CMD_EXEC_CTX,
+    { "kv",          cmd_stack,      STACK_VERBOSE,           CMD_STOPPED | CMD_VM,
       "kv [frames]",                "call stack with home-space args and parameters" },
     { "~",           cmd_cpu,        0,                       CMD_TARGET,
       "~ | ~<n>s | ~<cpus> <cmd>",  "list, switch, or run a command on: n n-m n,m * ! (others) !n" },
@@ -3072,7 +3080,7 @@ static const cmd_def commands[] = {
                                          "type; -r expands nested structs" },
     { "x",           cmd_x,          0,                       0,
       "x [module!]pattern",         "list symbols matching * and ? (any case)" },
-    { "find",        cmd_find_module, 0,                      CMD_TARGET | CMD_VM | CMD_EXEC_CTX,
+    { "find",        cmd_find_module, 0,                      CMD_TARGET | CMD_VM,
       "find <addr> [<ext> [L<len>] [dir]]", "find the image holding addr (from images folder), or "
                                             "search files for its bytes" },
     { "snapsave",    cmd_save,       0,                       CMD_STOPPED,
@@ -3117,11 +3125,13 @@ static dbg_status cmd_help(IN dbg_ctx *dbg, IN cmd_args *args, IN uintptr_t arg)
             "  symbols give the prototype), while $argN, parameters and times() are as they\n"
             "  were at the call; the target stops at the return address.\n");
     dbg_out(dbg, DBG_OUT_NORMAL,
-            "Guest (VMX): prefix v for the current guest's virtual addresses and registers\n"
-            "  (vdb, veb, vu, vub, v?, vr, vk, vbp, !vpte) and !v for its physical addresses\n"
-            "  (!vdb, !veb). Stopped in the guest, k and find show the guest, u and ub do\n"
-            "  too without an address, and a command given an address the host cannot\n"
-            "  access runs again as its v form.\n"
+            "Guest (VMX): a command with no prefix works on the space the processor\n"
+            "  executes in, so every command means the guest at a guest stop. Prefix v for\n"
+            "  the current guest's virtual addresses and registers (vdb, veb, vu, vub, v?,\n"
+            "  vr, vk, vbp, !vpte) and !v for its physical addresses (!vdb, !veb). Prefix h\n"
+            "  for the host's memory and breakpoints at a guest stop (hdb, heb, hu, hub, h?,\n"
+            "  hbp, !hpte) and !h for its physical addresses (!hdb, !heb). The host's\n"
+            "  registers and frames are not in the VMCS, so there is no hr and no hk.\n"
             "Ranges: <addr> L<count> or <start> <end>. ';' separates commands; an empty line\n"
             "  repeats the last step or dump.\n");
     return DBG_OK;
@@ -3153,6 +3163,22 @@ static const cmd_def *cmd_find_vm(IN const char *name, IN size_t len)
     return def && (def->flags & CMD_VM) ? def : NULL;
 }
 
+static const cmd_def *cmd_find_host(IN const char *name, IN size_t len)
+{
+    const cmd_def *def;
+    char           base[16];
+
+    def = NULL;
+    if (len >= 2 && len <= sizeof base && name[0] == 'h') {
+        def = cmd_find(name + 1, len - 1);
+    } else if (len >= 3 && len <= sizeof base && name[0] == '!' && name[1] == 'h') {
+        base[0] = '!';
+        memcpy(base + 1, name + 2, len - 2);
+        def = cmd_find(base, len - 1);
+    }
+    return def && (def->flags & CMD_HOST) ? def : NULL;
+}
+
 static void report(IN dbg_ctx *dbg, IN const cmd_args *args)
 {
     int column;
@@ -3162,13 +3188,20 @@ static void report(IN dbg_ctx *dbg, IN const cmd_args *args)
 }
 
 static dbg_status run_def(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN const cmd_def *def,
-                          IN bool guest)
+                          IN cmd_space_mode mode)
 {
     guest_overlay *saved;
     uint8_t        saved_space;
     dbg_status     status;
 
-    if (!guest)
+    if (mode == CMD_SPACE_HOST) {
+        saved_space = dbg->space;
+        dbg->space = DBG_SPACE_HOST;
+        status = def->fn(dbg, args, def->arg);
+        dbg->space = saved_space;
+        return status;
+    }
+    if (mode == CMD_SPACE_AUTO && (!(def->flags & CMD_VM) || !vmx_non_root(dbg)))
         return def->fn(dbg, args, def->arg);
     status = guest_prepare(dbg);
     if (status != DBG_OK)
@@ -3188,7 +3221,7 @@ static dbg_status run_def(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN const c
 }
 
 static dbg_status run_on_cpus(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN const cmd_def *def,
-                              IN bool guest)
+                              IN cmd_space_mode mode)
 {
     const char *start;
     uint32_t    stops;
@@ -3223,7 +3256,7 @@ static dbg_status run_on_cpus(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN con
             args->cursor = start;
             args->err_at = NULL;
             args->err[0] = '\0';
-            status = run_def(dbg, args, def, guest);
+            status = run_def(dbg, args, def, mode);
         }
         if (status != DBG_OK) {
             if (args->err[0])
@@ -3250,9 +3283,7 @@ static dbg_status exec_command(IN OUT dbg_ctx *dbg, IN const char *line, IN cons
     cmd_args       args;
     size_t         len;
     size_t         index;
-    const char    *args_start;
-    bool           guest;
-    bool           host_try;
+    cmd_space_mode mode;
     dbg_status     status;
 
     args.line = line;
@@ -3265,7 +3296,8 @@ static dbg_status exec_command(IN OUT dbg_ctx *dbg, IN const char *line, IN cons
         return DBG_OK;
 
     name = args.cursor;
-    if ((*args.cursor == 'v' || *args.cursor == 'V') && args.cursor[1] == '?') {
+    if ((*args.cursor == 'v' || *args.cursor == 'V' || *args.cursor == 'h' ||
+         *args.cursor == 'H') && args.cursor[1] == '?') {
         args.cursor += 2;
     } else if (*args.cursor == '?' || *args.cursor == '~') {
         args.cursor++;
@@ -3287,12 +3319,18 @@ static dbg_status exec_command(IN OUT dbg_ctx *dbg, IN const char *line, IN cons
     lower_name[index] = '\0';
 
     def = len < sizeof lower_name ? cmd_find(lower_name, len) : NULL;
-    guest = false;
+    mode = CMD_SPACE_AUTO;
     if (!def && len < sizeof lower_name) {
         def = cmd_find_vm(lower_name, len);
-        guest = def != NULL;
+        if (def)
+            mode = CMD_SPACE_GUEST;
     }
-    shown = guest ? lower_name : (def ? def->name : NULL);
+    if (!def && len < sizeof lower_name) {
+        def = cmd_find_host(lower_name, len);
+        if (def)
+            mode = CMD_SPACE_HOST;
+    }
+    shown = mode != CMD_SPACE_AUTO ? lower_name : (def ? def->name : NULL);
     if (!def) {
         cmd_fail(&args, name, "unknown command '%.*s' (try help)", (int)(len ? len : 1), name);
         report(dbg, &args);
@@ -3324,13 +3362,14 @@ static dbg_status exec_command(IN OUT dbg_ctx *dbg, IN const char *line, IN cons
         return DBG_E_BADARG;
     }
 
-    if (!guest && !cpus && (def->flags & (CMD_EXEC_CTX | CMD_EXEC_NOARG)) && vmx_non_root(dbg) &&
-        ((def->flags & CMD_EXEC_CTX) || cmd_at_end(&args)))
-        guest = true;
-    host_try = !guest && !cpus && (def->flags & CMD_VM) && !cmd_at_end(&args) &&
-               vmx_non_root(dbg);
-    args_start = args.cursor;
-    if (guest && !cpus) {
+    if (mode == CMD_SPACE_HOST && (def->flags & CMD_PC_DEFAULT) && cmd_at_end(&args) &&
+        vmx_non_root(dbg)) {
+        cmd_fail(&args, NULL,
+                 "%s needs an address: the host rip is not in the register view", shown);
+        report(dbg, &args);
+        return DBG_E_BADARG;
+    }
+    if (mode == CMD_SPACE_GUEST && !cpus) {
         status = guest_prepare(dbg);
         if (status != DBG_OK) {
             dbg_out(dbg, DBG_OUT_ERROR, "%s: %s\n", shown, dbg_status_str(status));
@@ -3338,20 +3377,13 @@ static dbg_status exec_command(IN OUT dbg_ctx *dbg, IN const char *line, IN cons
         }
     }
     if (cpus && !(def->flags & (CMD_RUN | CMD_CPU_FILTER)) && def->fn != cmd_cpu)
-        status = run_on_cpus(dbg, &args, def, guest);
+        status = run_on_cpus(dbg, &args, def, mode);
     else
-        status = run_def(dbg, &args, def, guest);
-    if (status == DBG_E_FAULT && host_try && !args.err[0] && guest_prepare(dbg) == DBG_OK) {
-        dbg_out(dbg, DBG_OUT_NORMAL, "%s: not accessible in the host, using the guest (%s%s)\n",
-                shown, shown[0] == '!' ? "!v" : "v", shown[0] == '!' ? shown + 1 : shown);
-        args.cursor = args_start;
-        guest = true;
-        status = run_def(dbg, &args, def, guest);
-    }
+        status = run_def(dbg, &args, def, mode);
     if (status != DBG_OK && !args.reported) {
         if (args.err[0])
             report(dbg, &args);
-        else if (guest && dbg->guest.fault_text[0])
+        else if (mode != CMD_SPACE_HOST && dbg->guest.fault_text[0])
             dbg_out(dbg, DBG_OUT_ERROR, "%s: %s\n", shown, dbg->guest.fault_text);
         else
             dbg_out(dbg, DBG_OUT_ERROR, "%s: %s\n", shown, dbg_status_str(status));

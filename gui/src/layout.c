@@ -556,7 +556,7 @@ void app_exec(app_state *app, cpu_view *view, const char *line)
         view = app_view(app, app->active);
     if (view)
         view_bind(app, view);
-    dbg_set_space(app->dbg, DBG_SPACE_HOST);
+    dbg_set_space(app->dbg, dbg_exec_space(app->dbg));
     dbg_exec(app->dbg, line);
     dbg_set_space(app->dbg, dbg_exec_space(app->dbg));
     app_views_dirty(app, false);

@@ -52,17 +52,16 @@ static bool space_overlaps(IN uint8_t left, IN uint8_t right)
     return left == right || left == DBG_SPACE_ANY || right == DBG_SPACE_ANY;
 }
 
-/* The space a breakpoint set now belongs to: the guest when the command asks for it with
- * the v prefix, the host and every guest while VMX is off, and otherwise the space the
- * processor executes in, so bp in non-root belongs to the guest. */
+/* The space a breakpoint set now belongs to. The command space already says which one the
+ * command means: the guest at a guest stop or after the v prefix, the host in root or after
+ * the h prefix. While VMX is off there is no host and no guest yet, so the breakpoint
+ * belongs to both and stops the hypervisor and every later guest. */
 static uint8_t bp_space_now(IN OUT dbg_ctx *dbg)
 {
     if (dbg->space == DBG_SPACE_GUEST)
         return DBG_SPACE_GUEST;
-    if (!(dbg->target.regblocks & EM_RB_BIT(EM_RB_X86_VMX)))
+    if (!(dbg->target.regblocks & EM_RB_BIT(EM_RB_X86_VMX)) || vmx_on(dbg))
         return DBG_SPACE_HOST;
-    if (vmx_on(dbg))
-        return (uint8_t)dbg_exec_space(dbg);
     return DBG_SPACE_ANY;
 }
 
