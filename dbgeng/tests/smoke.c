@@ -1,6 +1,6 @@
 /* End-to-end check of dbgeng against a running fake_target:
  *
- *   emstub_fake_target            (in one terminal)
+ *   emstub_fake_target [--vmx] [--reverse]   (in one terminal)
  *   dbgeng_smoke [host] [port]    (in another)
  */
 #ifndef _WIN32
@@ -1152,6 +1152,52 @@ static unsigned long long target_executed(dbg_ctx *dbg)
     return executed;
 }
 
+/* fake_target --reverse: the machine goes back through its history, which starts where the
+ * debugger last changed it (here, the register writes). */
+static void test_reverse(dbg_ctx *dbg)
+{
+    const em_x86_regs *r;
+    int                i;
+
+    CHECK(dbg_exec(dbg, "bc *; r rip=401040; r rsp=40ff00; r rax=0") == DBG_OK);
+    for (i = 0; i < 3; i++)
+        CHECK(dbg_step(dbg) == DBG_OK);
+    CHECK(dbg_pc(dbg) == 0x40102B);
+    CHECK(dbg_step_back(dbg) == DBG_OK && dbg_pc(dbg) == 0x401024 &&
+          dbg->last_stop.reason == EM_STOP_STEP);
+    CHECK(dbg_exec(dbg, "t-") == DBG_OK && dbg_pc(dbg) == 0x401020);
+    CHECK(dbg_step_back(dbg) == DBG_OK && dbg_pc(dbg) == 0x401040);
+    CHECK(dbg_step_back(dbg) == DBG_OK && dbg_pc(dbg) == 0x401040 &&
+          dbg->last_stop.reason == EM_STOP_HISTORY_END);
+    CHECK(dbg_step(dbg) == DBG_OK && dbg_pc(dbg) == 0x401020);
+
+    /* Forward to the loop body's fourth hit (rcx = 3), then back through the hits. */
+    CHECK(dbg_exec(dbg, "bp 401008") == DBG_OK);
+    for (i = 0; i < 4; i++)
+        CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg));
+    r = dbg_regs(dbg);
+    CHECK(r && r->core.rip == 0x401008 && r->core.rcx == 3);
+    CHECK(dbg_continue_back(dbg) == DBG_OK && wait_stop(dbg));
+    r = dbg_regs(dbg);
+    CHECK(r && r->core.rip == 0x401008 && r->core.rcx == 2 &&
+          dbg->last_stop.reason == EM_STOP_BREAKPOINT);
+
+    /* A condition that is false at a hit: g- looks further back. */
+    CHECK(dbg_exec(dbg, "bc *; bp 401008 \"rcx == 0\"") == DBG_OK);
+    CHECK(dbg_exec(dbg, "g-") == DBG_OK && wait_stop(dbg));
+    r = dbg_regs(dbg);
+    CHECK(r && r->core.rip == 0x401008 && r->core.rcx == 0 &&
+          dbg->last_stop.reason == EM_STOP_BREAKPOINT);
+    CHECK(dbg_continue_back(dbg) == DBG_OK && wait_stop(dbg));
+    CHECK(dbg_pc(dbg) == 0x401040 && dbg->last_stop.reason == EM_STOP_HISTORY_END);
+
+    /* Forward again from the start: the same history. */
+    CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg));
+    r = dbg_regs(dbg);
+    CHECK(r && r->core.rip == 0x401008 && r->core.rcx == 0);
+    CHECK(dbg_exec(dbg, "bc *") == DBG_OK);
+}
+
 static void test_reconnect(dbg_ctx *dbg, const char *host, uint16_t port)
 {
     unsigned long long executed;
@@ -1372,6 +1418,13 @@ int main(int argc, char **argv)
     }
     else
         printf("no VMX state reported: start emstub_fake_target --vmx to test guest memory\n");
+
+    if (dbg_target_has_reverse(dbg))
+        test_reverse(dbg);
+    else {
+        CHECK(exec_shows(dbg, "t-", DBG_E_BADARG, "cannot go back"));
+        printf("no reverse: start emstub_fake_target --reverse to test t- and g-\n");
+    }
 
     test_reconnect(dbg, host, port);
 

@@ -490,3 +490,24 @@ static bool line_continues(IN OUT dbg_ctx *dbg, IN uint64_t pc)
     return sym_func_start(dbg, pc) == plan->func_start;
 }
 ```
+
+## Step Back
+
+`t-` steps back one instruction and `g-` goes back to the last breakpoint hit. Only a target that replays a recording can go back (`EM_FEAT_REVERSE`), for example QEMU with `-icount ...,rr=replay`. The whole machine goes back, so a held cpu refuses the command.
+
+QEMU cannot run backwards. It loads the nearest earlier snapshot and replays forward to the position: one instruction earlier for `t-`, or the last breakpoint or watchpoint hit for `g-`. With no earlier hit, the stop is `EM_STOP_HISTORY_END` at the start of the history. The first debugger that attaches saves the snapshot `start_debugging`, so the history starts there.
+
+The stub finds the last hit without the breakpoint conditions. When the condition of that hit is false, `process_stop` sends `CONTINUE_BACK` again from there, until a hit stops or the history ends.
+
+```cpp
+static void process_stop(IN OUT dbg_ctx *dbg)
+{
+    back = dbg->going_back;
+    dbg->going_back = false;
+    outcome = bp_hit(dbg);
+    if (back && outcome != BP_STOP_REPORT && dbg->last_stop.reason != EM_STOP_STEP) {
+        if (send_back(dbg, EM_CMD_CONTINUE_BACK) == DBG_OK)
+            return;
+    }
+}
+```

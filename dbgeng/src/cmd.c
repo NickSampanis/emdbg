@@ -218,6 +218,39 @@ static dbg_status cmd_go(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_
     return dbg_continue(dbg);
 }
 
+enum {
+    BACK_STEP,
+    BACK_CONTINUE,
+};
+
+static dbg_status cmd_back(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    dbg_status status;
+    uint16_t   cpu;
+    uint16_t   held;
+    char       list[128];
+
+    if (args->cpus && arg == BACK_CONTINUE)
+        return cmd_fail(args, NULL, "g- moves every processor back");
+    status = arg_end(args);
+    if (status != DBG_OK)
+        return status;
+    if (!dbg_target_has_reverse(dbg))
+        return cmd_fail(args, NULL, "the target cannot go back: start QEMU in replay mode "
+                        "(-icount ...,rr=replay)");
+    cpu = dbg_current_cpu(dbg);
+    if (args->cpus && dbg_cpu_set_get_count(dbg, args->cpus, &cpu) > 1)
+        return cmd_fail(args, NULL, "t- steps one processor back: use ~<n>");
+    held = held_list(dbg, list, sizeof list);
+    if (held)
+        return cmd_fail(args, NULL, "going back moves every processor, but some are held:%s "
+                        "(~* unhold)", list);
+    status = dbg_set_cpu(dbg, cpu);
+    if (status != DBG_OK)
+        return status;
+    return arg == BACK_STEP ? dbg_step_back(dbg) : dbg_continue_back(dbg);
+}
+
 static dbg_status cmd_hold(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     const dbg_cpu_set *cpus;
@@ -2984,6 +3017,10 @@ static const cmd_def commands[] = {
       "unhold",                     "let a held processor run again" },
     { "t",           cmd_step,       STEP_INTO,               CMD_STOPPED | CMD_REPEAT | CMD_RUN,
       "t",                          "step into (one instruction)" },
+    { "t-",          cmd_back,       BACK_STEP,               CMD_STOPPED | CMD_REPEAT | CMD_RUN,
+      "t-",                         "step back one instruction (a target that replays a recording)" },
+    { "g-",          cmd_back,       BACK_CONTINUE,           CMD_STOPPED | CMD_RUN,
+      "g-",                         "go back to the last breakpoint hit, or to the start of the recording" },
     { "p",           cmd_step,       STEP_OVER,               CMD_STOPPED | CMD_REPEAT | CMD_RUN,
       "p",                          "step over calls, int, syscall, rep" },
     { "gu",          cmd_step,       STEP_OUT,                CMD_STOPPED | CMD_RUN,
@@ -3335,6 +3372,10 @@ static dbg_status exec_command(IN OUT dbg_ctx *dbg, IN const char *line, IN cons
         if (*args.cursor == '!' || *args.cursor == '.')
             args.cursor++;
         while (isalnum((unsigned char)*args.cursor) || *args.cursor == '_')
+            args.cursor++;
+        if (args.cursor == name + 1 && (name[0] == 't' || name[0] == 'T' || name[0] == 'g' ||
+                                        name[0] == 'G') && *args.cursor == '-' &&
+            (!args.cursor[1] || args.cursor[1] == ' ' || args.cursor[1] == '\t'))
             args.cursor++;
         if (args.cursor == name + 1 && (name[0] == 'l' || name[0] == 'L') &&
             (*args.cursor == '+' || *args.cursor == '-') && isalpha((unsigned char)args.cursor[1])) {

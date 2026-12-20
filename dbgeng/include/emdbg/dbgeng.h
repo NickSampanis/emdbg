@@ -110,6 +110,7 @@ bool        dbg_target_has_run_set(IN const dbg_ctx *dbg);
 bool        dbg_target_has_hw_watch(IN const dbg_ctx *dbg);
 bool        dbg_target_has_jit(IN const dbg_ctx *dbg);
 bool        dbg_target_has_continue_step(IN const dbg_ctx *dbg);
+bool        dbg_target_has_reverse(IN const dbg_ctx *dbg);
 bool        dbg_target_has_held_access(IN const dbg_ctx *dbg);
 /* dbg_cpu_set_has(cpu) and dbg->state == DBG_STATE_RUNNING */
 /* !dbg_cpu_set_has(cpu) and dbg->state == DBG_STATE_RUNNING */
@@ -131,6 +132,9 @@ dbg_status  dbg_write_mem(IN OUT dbg_ctx *dbg, IN uint8_t space, IN uint64_t add
 dbg_status  dbg_continue(IN OUT dbg_ctx *dbg);
 dbg_status  dbg_continue_wake(IN OUT dbg_ctx *dbg, IN uint16_t cpu);
 dbg_status  dbg_step(IN OUT dbg_ctx *dbg);
+/* A target that replays a recording (EM_FEAT_REVERSE): the whole machine goes back. */
+dbg_status  dbg_step_back(IN OUT dbg_ctx *dbg);
+dbg_status  dbg_continue_back(IN OUT dbg_ctx *dbg);
 dbg_status  dbg_pause(IN OUT dbg_ctx *dbg);
 
 typedef enum dbg_cpu_mode {

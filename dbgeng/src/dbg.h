@@ -536,6 +536,7 @@ struct dbg_ctx {
     dbg_cpu_set   held;
     bool          solo;
     uint16_t      solo_cpu;
+    bool          going_back;
 
     bp_entry     *bps;
     int           bp_count;

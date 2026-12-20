@@ -725,6 +725,7 @@ const char *app_reason_name(em_stop_reason r)
     case EM_STOP_WATCH:      return "watchpoint";
     case EM_STOP_EXCEPTION:  return "exception";
     case EM_STOP_RESET:      return "reset";
+    case EM_STOP_HISTORY_END: return "start of recording";
     }
     return "?";
 }

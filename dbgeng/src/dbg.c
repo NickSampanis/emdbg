@@ -498,6 +498,11 @@ bool dbg_target_has_continue_step(IN const dbg_ctx *dbg)
     return dbg->have_target && (dbg->target.features & EM_FEAT_CONTINUE_STEP) != 0;
 }
 
+bool dbg_target_has_reverse(IN const dbg_ctx *dbg)
+{
+    return dbg->have_target && (dbg->target.features & EM_FEAT_REVERSE) != 0;
+}
+
 bool dbg_target_has_held_access(IN const dbg_ctx *dbg)
 {
     return dbg->have_target && (dbg->target.features & EM_FEAT_HELD_ACCESS) != 0;
@@ -1731,6 +1736,64 @@ dbg_status dbg_continue_wake(IN OUT dbg_ctx *dbg, IN uint16_t cpu)
     return check_link(dbg, status);
 }
 
+static dbg_status send_back(IN OUT dbg_ctx *dbg, IN uint16_t type)
+{
+    em_step_req step_req;
+    em_empty    empty;
+    dbg_status  status;
+
+    memset(&step_req, 0, sizeof step_req);
+    memset(&empty, 0, sizeof empty);
+    step_req.cpu = dbg->cpu;
+    if (type == EM_CMD_STEP_BACK)
+        status = link_call(&dbg->link, type, &step_req, sizeof step_req, NULL, 0, NULL, 0, NULL,
+                           DBG_CALL_TIMEOUT_MS);
+    else
+        status = link_call(&dbg->link, type, &empty, sizeof empty, NULL, 0, NULL, 0, NULL,
+                           DBG_CALL_TIMEOUT_MS);
+    if (status != DBG_OK)
+        return status;
+    dbg_cpu_set_none(&dbg->bps_reported);
+    dbg->going_back = true;
+    dbg->state = DBG_STATE_RUNNING;
+    dbg->regs.valid = 0;
+    dbg->guest.cache_count = 0;
+    return DBG_OK;
+}
+
+static dbg_status go_back(IN OUT dbg_ctx *dbg, IN uint16_t type)
+{
+    uint16_t   index;
+    dbg_status status;
+
+    status = require_stopped(dbg);
+    if (status != DBG_OK)
+        return status;
+    if (!dbg_target_has_reverse(dbg))
+        return DBG_E_UNSUPPORTED;
+    for (index = 0; index < dbg_cpu_count(dbg); index++)
+        if (dbg_cpu_held(dbg, index))
+            return DBG_E_HELD;
+    dbg->solo = false;
+    dbg->plan.kind = PLAN_NONE;
+    status = send_back(dbg, type);
+    if (status == DBG_OK && type == EM_CMD_STEP_BACK)
+        wait_stopped(dbg, DBG_WAIT_STOP_MS);
+    if (status == DBG_OK && dbg->link.open && dbg->state == DBG_STATE_RUNNING)
+        emit(dbg, DBG_EV_RUNNING);
+    return check_link(dbg, status);
+}
+
+dbg_status dbg_step_back(IN OUT dbg_ctx *dbg)
+{
+    return go_back(dbg, EM_CMD_STEP_BACK);
+}
+
+dbg_status dbg_continue_back(IN OUT dbg_ctx *dbg)
+{
+    return go_back(dbg, EM_CMD_CONTINUE_BACK);
+}
+
 dbg_status dbg_step(IN OUT dbg_ctx *dbg)
 {
     bool       stepped;
@@ -1858,18 +1921,33 @@ uint64_t dbg_pc(IN const dbg_ctx *dbg)
     return (regs->seg.cs.base + (uint16_t)regs->core.rip) & 0xFFFFFFFFull;
 }
 
+static dbg_status send_back(IN OUT dbg_ctx *dbg, IN uint16_t type);
+
 static void process_stop(IN OUT dbg_ctx *dbg)
 {
     plan_result result;
     bp_stop     outcome;
     bool        resumed;
+    bool        back;
     dbg_status  status;
 
     while (dbg->stop_raw) {
         dbg->stop_raw = false;
         dbg->frame_index = 0;
         dbg->stop_generation++;
+        back = dbg->going_back;
+        dbg->going_back = false;
         outcome = bp_hit(dbg);
+        if (back && outcome != BP_STOP_REPORT && dbg->last_stop.reason != EM_STOP_STEP) {
+            /* A hit that does not stop, such as a false condition: look further back. */
+            if (send_back(dbg, EM_CMD_CONTINUE_BACK) == DBG_OK)
+                return;
+            outcome = BP_STOP_REPORT;
+        }
+        if (back && dbg->last_stop.reason == EM_STOP_HISTORY_END)
+            dbg_out(dbg, DBG_OUT_NORMAL, "reached the start of the recording\n");
+        if (back)
+            outcome = BP_STOP_REPORT;
         if (outcome == BP_STOP_FOREIGN_EXEC || outcome == BP_STOP_FOREIGN_DATA ||
             outcome == BP_STOP_FILTERED_EXEC || outcome == BP_STOP_FILTERED_DATA) {
             status = bp_skip_foreign(dbg, outcome == BP_STOP_FOREIGN_EXEC ||
