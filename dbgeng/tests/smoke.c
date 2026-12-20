@@ -120,12 +120,17 @@ static void test_vmx(dbg_ctx *dbg)
     CHECK(host_pc != 0x401100);
     CHECK(exec_shows(dbg, ".monitor vmx nonroot", DBG_OK, NULL));
     CHECK(exec_shows(dbg, "r rip", DBG_OK, "rip=0000000000401100"));
-    CHECK(exec_shows(dbg, "db 401000 L2", DBG_OK, "31 c0"));
-    CHECK(exec_shows(dbg, "u 401040 L1", DBG_OK, "call"));
+    CHECK(exec_shows(dbg, "r rax=5", DBG_E_BADARG, "cannot be changed"));
+    CHECK(exec_shows(dbg, "db 401000 L4", DBG_OK, "67 75 65 73"));
+    CHECK(exec_shows(dbg, "hdb 401000 L2", DBG_OK, "31 c0"));
+    CHECK(exec_shows(dbg, "hu 401040 L1", DBG_OK, "call"));
+    CHECK(exec_shows(dbg, "hu", DBG_E_BADARG, "needs an address"));
     CHECK(exec_shows(dbg, "u", DBG_OK, "xor rax, rax"));
     CHECK(exec_shows(dbg, "k 1", DBG_OK, "0x0000000000401100"));
     CHECK(exec_shows(dbg, "vdb 401000 L4", DBG_OK, "67 75 65 73"));
-    CHECK(exec_shows(dbg, "!pte 401000", DBG_OK, "=> phys 00000000`00011000"));
+    CHECK(exec_shows(dbg, "!pte 401000", DBG_OK,
+                     "=> gpa 00000000`00011000 -> phys 00000000`000d1000"));
+    CHECK(exec_shows(dbg, "!hpte 401000", DBG_OK, "=> phys 00000000`00011000"));
     CHECK(exec_shows(dbg, ".monitor vmx root", DBG_OK, NULL));
     CHECK(dbg_pc(dbg) == host_pc);
 
@@ -140,7 +145,7 @@ static void test_vmx(dbg_ctx *dbg)
     CHECK(exec_shows(dbg, "t; t", DBG_OK, NULL) && dbg_pc(dbg) == 0x401106);
     CHECK(exec_shows(dbg, "p", DBG_OK, "handled it") && dbg_pc(dbg) == 0x401109);
     CHECK(exec_shows(dbg, "t; t; t", DBG_OK, NULL) && dbg_pc(dbg) == 0x401106);
-    CHECK(exec_shows(dbg, "bp 401080", DBG_OK, NULL));
+    CHECK(exec_shows(dbg, "hbp 401080", DBG_OK, NULL));
     CHECK(exec_shows(dbg, "t", DBG_OK, "stopped at a breakpoint in the hypervisor"));
     CHECK(dbg_pc(dbg) == 0x401080 && !vmx_in_guest(dbg));
     CHECK(exec_shows(dbg, "vr", DBG_OK, "rip=0000000000401106"));
@@ -244,8 +249,9 @@ static void test_vmx_bps(dbg_ctx *dbg)
         CHECK(dbg_pc(dbg) == 0x401109 && vmx_in_guest(dbg));
         CHECK(dbg->last_stop.reason == EM_STOP_BREAKPOINT);
         CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg));
-        CHECK(dbg_pc(dbg) == 0x401109 && vmx_in_guest(dbg));
-        CHECK(exec_shows(dbg, "bp 401080", DBG_OK, NULL));
+        /* bp at a guest stop belongs to the guest, so 401100 stops the guest. */
+        CHECK(dbg_pc(dbg) == 0x401100 && vmx_in_guest(dbg));
+        CHECK(exec_shows(dbg, "hbp 401080", DBG_OK, NULL));
         CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg));
         CHECK(dbg_pc(dbg) == 0x401080 && !vmx_in_guest(dbg));
         CHECK(dbg_continue(dbg) == DBG_OK && wait_stop(dbg));

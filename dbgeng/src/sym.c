@@ -983,7 +983,7 @@ dbg_status dbg_sym_scan(IN OUT dbg_ctx *dbg, IN const char *file, IN uint64_t st
     if (module.is_elf) {
         dbg_out(dbg, DBG_OUT_ERROR,
                 "%s: scanning a range is for PE images; for an ELF use find <addr> .elf, or "
-                "load %s <bias>\n", module.symbol_file, module.name);
+                "load %s <bias>\n", module.symbol_file, module.symbol_file);
         module_free(&module);
         return DBG_E_BADARG;
     }
@@ -1022,7 +1022,7 @@ dbg_status dbg_sym_scan(IN OUT dbg_ctx *dbg, IN const char *file, IN uint64_t st
         if (base_count == 0)
             dbg_out(dbg, DBG_OUT_ERROR, "%s: not found in the range\n", module.name);
         for (index = 0; index < base_count; index++)
-            dbg_out(dbg, DBG_OUT_NORMAL, "load %s %08" PRIx64 "\n", module.name,
+            dbg_out(dbg, DBG_OUT_NORMAL, "load %s %08" PRIx64 "\n", module.symbol_file,
                     bases[index]);
         status = DBG_E_BADARG;
     }

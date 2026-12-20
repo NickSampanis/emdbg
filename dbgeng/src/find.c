@@ -921,7 +921,8 @@ const char *found_symbol_file(IN const dbg_ctx *dbg, IN const char *name)
 
 dbg_status dbg_find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_image *image)
 {
-    dbg_status status;
+    const char *chosen;
+    dbg_status  status;
 
     status = walk_image(dbg, addr, true, image);
     if (status == DBG_OK && (image->format == DBG_IMAGE_NONE || !image->contains))
@@ -929,7 +930,9 @@ dbg_status dbg_find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_image *
     if (status == DBG_OK && image->format != DBG_IMAGE_NONE && image->contains &&
         image->name[0]) {
         find_symbol_files(dbg, image);
-        snprintf(image->load_name, sizeof image->load_name, "%s", image->name);
+        chosen = dbg_image_symbol_file(image);
+        snprintf(image->load_name, sizeof image->load_name, "%s",
+                 chosen ? chosen : image->name);
         remember_image(dbg, image);
     }
     return status;

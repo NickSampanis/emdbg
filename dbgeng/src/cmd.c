@@ -1189,17 +1189,15 @@ static dbg_status cmd_reg(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr
     const char    *name;
     size_t         len;
     uint64_t       value;
+    bool           guest;
     dbg_status     status;
 
     (void)arg;
-    if (dbg->space == DBG_SPACE_GUEST) {
-        if (!cmd_at_end(args))
-            return cmd_fail(args, NULL, "the guest's registers cannot be changed");
-        print_regs(dbg);
-        return DBG_OK;
-    }
+    /* The guest's registers are read-only: the VMCS keeps them while the processor runs
+     * the host, so a write has nowhere to go. A read works in both spaces. */
+    guest = dbg->space == DBG_SPACE_GUEST;
     if (cmd_at_end(args)) {
-        if (dbg_get_frame(dbg))
+        if (!guest && dbg_get_frame(dbg))
             print_frame_regs(dbg, true);
         else
             print_regs(dbg);
@@ -1222,6 +1220,8 @@ static dbg_status cmd_reg(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr
                 reg_get(&dbg->regs, reg));
         return DBG_OK;
     }
+    if (guest)
+        return cmd_fail(args, NULL, "the guest's registers cannot be changed");
     if (*args->cursor != '=')
         return cmd_fail(args, NULL, "expected '='");
     args->cursor++;
@@ -2231,43 +2231,72 @@ static const char *file_name(IN const char *path)
     return name;
 }
 
-static void print_find_match(IN dbg_ctx *dbg, IN const dbg_find_match *match)
+/* load takes the path as one argument, so quote a path that has a space in it. */
+static void load_path(IN const char *path, OUT char *buf, IN size_t cap)
 {
+    if (strchr(path, ' '))
+        snprintf(buf, cap, "\"%s\"", path);
+    else
+        snprintf(buf, cap, "%s", path);
+}
+
+static void print_find_match(IN dbg_ctx *dbg, IN const dbg_find_match *match, IN const char *note)
+{
+    char        path[DBG_FIND_PATH + 4];
     const char *name;
-    const char *dot;
-    int         module_len;
 
     name = file_name(match->file);
-    dot = strrchr(name, '.');
-    module_len = dot && dot != name ? (int)(dot - name) : (int)strlen(name);
+    load_path(match->file, path, sizeof path);
     if (match->is_pe)
-        dbg_out(dbg, DBG_OUT_NORMAL, "load %.*s %" PRIx64 "        ; %s offset 0x%" PRIx64
-                " rva 0x%x%s\n", module_len, name, match->base, name, match->offset, match->rva,
-                match->aligned ? "" : " (unaligned base)");
+        dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; %s offset 0x%" PRIx64
+                " rva 0x%x%s%s\n", path, match->base, name, match->offset, match->rva,
+                match->aligned ? "" : " (unaligned base)", note);
     else if (match->is_elf)
-        dbg_out(dbg, DBG_OUT_NORMAL, "load %.*s %" PRIx64 "        ; %s offset 0x%" PRIx64
-                " vaddr %" PRIx64 ", ELF load bias %" PRIx64 "%s\n", module_len, name,
+        dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; %s offset 0x%" PRIx64
+                " vaddr %" PRIx64 ", ELF load bias %" PRIx64 "%s%s\n", path,
                 match->base, name, match->offset, match->vaddr, match->base,
-                match->aligned ? "" : " (unaligned bias)");
+                match->aligned ? "" : " (unaligned bias)", note);
     else
-        dbg_out(dbg, DBG_OUT_NORMAL, "load %.*s %" PRIx64 "        ; %s offset 0x%" PRIx64
-                " (not a PE image)\n", module_len, name, match->base, name, match->offset);
+        dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; %s offset 0x%" PRIx64
+                " (not a PE image)%s\n", path, match->base, name, match->offset, note);
 }
 
 static void print_find_matches(IN dbg_ctx *dbg, IN const dbg_find_match *matches,
                                IN int count, IN int max)
 {
     int shown;
+    int aligned;
+    int best;
     int pass;
     int index;
 
     shown = count < max ? count : max;
+    aligned = 0;
+    best = -1;
+    for (index = 0; index < shown; index++) {
+        if (matches[index].aligned) {
+            aligned++;
+            best = index;
+        }
+    }
+    /* one file with an aligned base among several is the one to load. */
+    if (shown < 2 || aligned != 1)
+        best = -1;
     for (pass = 0; pass < 2; pass++)
         for (index = 0; index < shown; index++)
             if (matches[index].aligned == (pass == 0))
-                print_find_match(dbg, &matches[index]);
+                print_find_match(dbg, &matches[index], index == best ? " (recommended)" : "");
     if (count > shown)
         dbg_out(dbg, DBG_OUT_NORMAL, "... %d more\n", count - shown);
+    if (shown > 1 && best < 0) {
+        if (aligned > 1)
+            dbg_out(dbg, DBG_OUT_NORMAL, "  %d of the files have an aligned base: load one, then "
+                    "check with ln that other addresses in the module give the names you "
+                    "expect\n", aligned);
+        else
+            dbg_out(dbg, DBG_OUT_NORMAL, "  no file has an aligned base: search more bytes with "
+                    "find <addr> <ext> L<n> to tell the files apart\n");
+    }
 }
 
 static dbg_status eval_word(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint64_t *number)
@@ -2380,6 +2409,7 @@ static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr)
 {
     dbg_image   image;
     char        detail[DBG_FIND_PATH * 4];
+    char        path[DBG_FIND_PATH + 4];
     const char *symbols;
     dbg_status  status;
 
@@ -2402,16 +2432,16 @@ static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr)
     }
     describe_image(&image, detail, sizeof detail);
     symbols = dbg_image_symbol_file(&image);
-    if (symbols && image.linked) {
-        dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; ELF linked at its addresses, "
-                "code %" PRIx64 "-%" PRIx64 "%s\n", image.load_name, image.bias, image.base,
-                image.base + image.size, detail);
-        return DBG_OK;
-    }
     if (symbols) {
-        dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; %s image %" PRIx64 "-%" PRIx64
-                "%s\n", image.load_name, image.bias, image_format_name(image.format), image.base,
-                image.base + image.size, detail);
+        load_path(image.load_name, path, sizeof path);
+        if (image.linked)
+            dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; ELF linked at its "
+                    "addresses, code %" PRIx64 "-%" PRIx64 "%s\n", path, image.bias, image.base,
+                    image.base + image.size, detail);
+        else
+            dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; %s image %" PRIx64 "-%"
+                    PRIx64 "%s\n", path, image.bias, image_format_name(image.format), image.base,
+                    image.base + image.size, detail);
         return DBG_OK;
     }
     dbg_out(dbg, DBG_OUT_NORMAL,
