@@ -1232,6 +1232,77 @@ static void test_reconnect(dbg_ctx *dbg, const char *host, uint16_t port)
     CHECK(dbg_exec(dbg, "bc *") == DBG_OK);
 }
 
+static int write_code_elf(const char *path, const uint8_t *code, uint64_t code_len, uint64_t vaddr)
+{
+    static const char names[] = "\0.text\0.shstrtab";
+    static uint8_t    out[0x1000];
+    uint64_t          section[3][10];
+    size_t            len;
+    size_t            i;
+    size_t            field;
+    FILE             *file;
+
+    memset(out, 0, sizeof out);
+    memcpy(out, "\x7f" "ELF\2\1\1", 7);
+    len = 16;
+    put_le(out, &len, 2, 2); put_le(out, &len, 62, 2); put_le(out, &len, 1, 4);
+    put_le(out, &len, vaddr, 8); put_le(out, &len, 64, 8); put_le(out, &len, 0x800, 8);
+    put_le(out, &len, 0, 4); put_le(out, &len, 64, 2); put_le(out, &len, 56, 2);
+    put_le(out, &len, 1, 2); put_le(out, &len, 64, 2); put_le(out, &len, 3, 2);
+    put_le(out, &len, 2, 2);
+    put_le(out, &len, 1, 4); put_le(out, &len, 5, 4); put_le(out, &len, 0x200, 8);
+    put_le(out, &len, vaddr, 8); put_le(out, &len, vaddr, 8); put_le(out, &len, code_len, 8);
+    put_le(out, &len, code_len, 8); put_le(out, &len, 0x1000, 8);
+    memcpy(out + 0x200, code, (size_t)code_len);
+    memcpy(out + 0x700, names, sizeof names);
+
+    memset(section, 0, sizeof section);
+    section[1][0] = 1; section[1][1] = 1; section[1][2] = 6; section[1][3] = vaddr;
+    section[1][4] = 0x200; section[1][5] = code_len; section[1][8] = 16;
+    section[2][0] = 7; section[2][1] = 3; section[2][4] = 0x700; section[2][5] = sizeof names;
+    section[2][8] = 1;
+    len = 0x800;
+    for (i = 0; i < 3; i++)
+        for (field = 0; field < 10; field++)
+            put_le(out, &len, section[i][field],
+                   field == 0 || field == 1 || field == 6 || field == 7 ? 4 : 8);
+    file = fopen(path, "wb");
+    if (!file)
+        return 0;
+    fwrite(out, 1, sizeof out, file);
+    fclose(file);
+    return 1;
+}
+
+static void load_address_checks(dbg_ctx *dbg)
+{
+    uint8_t  code[0x100];
+    uint32_t done;
+
+    CHECK(dbg_read_mem(dbg, EM_SPACE_VIRT, 0x401000, code, sizeof code, &done) == DBG_OK);
+    CHECK(exec_shows(dbg, ".exepath .; r rip=401000", DBG_OK, NULL));
+    CHECK(exec_shows(dbg, "load rip", DBG_E_BADARG, "no symbol file found for 401000"));
+    CHECK(dbg_module_count(dbg) == 0);
+
+    CHECK(write_code_elf("smoke_one.elf", code, sizeof code, 0x1000));
+    CHECK(exec_shows(dbg, "load rip", DBG_OK, "Module added with name smoke_one"));
+    CHECK(dbg_module_count(dbg) == 1 && dbg_module_get(dbg, 0)->base == 0x401000);
+    CHECK(exec_shows(dbg, "unload smoke_one rip", DBG_OK, "unloading smoke_one"));
+
+    CHECK(write_code_elf("smoke_two.elf", code, sizeof code, 0x1010));
+    CHECK(exec_shows(dbg, "load rip", DBG_OK, "(recommended)"));
+    CHECK(strstr(captured, "Module added with name smoke_one") != NULL);
+    CHECK(dbg_module_count(dbg) == 1 && !strcmp(dbg_module_get(dbg, 0)->name, "smoke_one"));
+    CHECK(exec_shows(dbg, "unload *", DBG_OK, NULL));
+
+    CHECK(write_code_elf("smoke_two.elf", code, sizeof code, 0x2000));
+    CHECK(exec_shows(dbg, "load rip", DBG_E_BADARG, "2 candidates and none is recommended"));
+    CHECK(dbg_module_count(dbg) == 0);
+    remove("smoke_one.elf");
+    remove("smoke_two.elf");
+    CHECK(exec_shows(dbg, ".exepath \"\"", DBG_OK, NULL));
+}
+
 int main(int argc, char **argv)
 {
     static const uint8_t checksum_start[] = { 0x31, 0xC0, 0x85, 0xF6 };
@@ -1402,12 +1473,15 @@ int main(int argc, char **argv)
     CHECK(dbg_exec(dbg, "find 401060") == DBG_OK);
     CHECK(dbg_exec(dbg, "load smoke_found") == DBG_OK);
     CHECK(dbg_exec(dbg, "unload smoke_found") == DBG_OK);
+    CHECK(exec_shows(dbg, "r rip=401060; load rip", DBG_OK, "Module added with name smoke_found"));
+    CHECK(exec_shows(dbg, "unload smoke_found 401060", DBG_OK, "unloading smoke_found"));
     CHECK(dbg_exec(dbg, "load smoke_nosuch") == DBG_E_BADARG);
     CHECK(dbg_exec(dbg, "load smoke_stale.ids 400000") == DBG_OK);
     CHECK(dbg_exec(dbg, "unload smoke_found") == DBG_OK);
     CHECK(dbg_exec(dbg, "unload smoke_stale") != DBG_OK);
     remove("smoke_found.ids");
     remove("smoke_stale.ids");
+    load_address_checks(dbg);
 
     inline_step_checks(dbg);
 

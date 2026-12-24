@@ -716,6 +716,7 @@ bool       image_locate(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT uint64_t *bas
 bool       image_fingerprint(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT uint64_t *fingerprint);
 bool       image_find_ids(IN dbg_ctx *dbg, IN uint64_t fingerprint, OUT char *path, IN size_t cap);
 const char *found_symbol_file(IN const dbg_ctx *dbg, IN const char *name);
+bool       found_image_named(IN const dbg_ctx *dbg, IN const char *file);
 
 bool       frame_unwind(IN OUT dbg_ctx *dbg, IN uint64_t pc, IN uint64_t lookup,
                         OUT unwind_result *rule);

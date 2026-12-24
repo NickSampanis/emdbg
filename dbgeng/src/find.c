@@ -919,6 +919,18 @@ const char *found_symbol_file(IN const dbg_ctx *dbg, IN const char *name)
     return NULL;
 }
 
+bool found_image_named(IN const dbg_ctx *dbg, IN const char *file)
+{
+    char name[128];
+    int  index;
+
+    module_name_from(file, name, sizeof name);
+    for (index = 0; index < dbg->found_image_count; index++)
+        if (names_match(dbg->found_images[index].name, name))
+            return true;
+    return false;
+}
+
 dbg_status dbg_find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OUT dbg_image *image)
 {
     const char *chosen;

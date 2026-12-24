@@ -67,6 +67,19 @@ typedef struct cmd_def {
     const char *help;
 } cmd_def;
 
+static dbg_status run_def(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN const cmd_def *def,
+                          IN cmd_space_mode mode);
+
+typedef struct find_choice {
+    char     file[DBG_FIND_PATH];
+    uint64_t base;
+    int      candidates;
+    bool     chosen;
+} find_choice;
+
+static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OPT_OUT find_choice *choice);
+static dbg_status eval_word(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, OUT uint64_t *number);
+
 enum { FMT_HEX, FMT_ASCII, FMT_UNICODE };
 #define MEM_ARG(width, fmt, phys)  ((uintptr_t)(width) | ((uintptr_t)(fmt) << 8) | ((uintptr_t)(phys) << 16))
 #define ARG_WIDTH(arg)             ((unsigned)((arg) & 0xFF))
@@ -2016,6 +2029,70 @@ static dbg_status cmd_monitor(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uin
     return dbg_monitor(dbg, args->cursor);
 }
 
+static dbg_status cmd_load_address(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
+{
+    find_choice *choice;
+    const char  *addr_at;
+    uint64_t     addr;
+    dbg_status   status;
+
+    (void)arg;
+    cmd_skip_ws(args);
+    addr_at = args->cursor;
+    status = eval_word(dbg, args, &addr);
+    if (status != DBG_OK)
+        return status;
+    if (!dbg_cpu_stopped(dbg, dbg_current_cpu(dbg)))
+        return dbg_get_state(dbg) == DBG_STATE_DISCONNECTED ? DBG_E_DISCONNECTED : DBG_E_RUNNING;
+    choice = malloc(sizeof *choice);
+    if (!choice)
+        return DBG_E_NOMEM;
+    memset(choice, 0, sizeof *choice);
+    status = find_image(dbg, addr, choice);
+    if (status == DBG_OK) {
+        if (choice->chosen)
+            status = dbg_sym_load(dbg, choice->file, choice->base);
+        else if (choice->candidates)
+            status = cmd_fail(args, addr_at, "%d candidates and none is recommended; run one of "
+                              "the load lines above", choice->candidates);
+        else
+            status = cmd_fail(args, addr_at, "no symbol file found for %" PRIx64, addr);
+    }
+    free(choice);
+    return status;
+}
+
+static const cmd_def load_address_def = {
+    "load", cmd_load_address, 0, CMD_TARGET | CMD_VM, NULL, NULL
+};
+
+static bool is_plain_name(IN const char *text)
+{
+    const char *cursor;
+
+    for (cursor = text; *cursor; cursor++)
+        if (!isalnum((unsigned char)*cursor) && *cursor != '_' && *cursor != '-')
+            return false;
+    return !reg_find(text, strlen(text));
+}
+
+static dbg_status load_name_or_address(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args,
+                                       IN const char *word_at, IN const char *word)
+{
+    dbg_status status;
+
+    if (*word_at == '"' || found_image_named(dbg, word) ||
+        (strpbrk(word, "./\\:") && !strchr(word, '!')))
+        return dbg_sym_load_found(dbg, word);
+    args->cursor = word_at;
+    status = run_def(dbg, args, &load_address_def, CMD_SPACE_AUTO);
+    if (status == DBG_OK || args->cursor != word_at || !is_plain_name(word))
+        return status;
+    args->err_at = NULL;
+    args->err[0] = '\0';
+    return dbg_sym_load_found(dbg, word);
+}
+
 static dbg_status cmd_load_syms(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
     char        path[512];
@@ -2035,7 +2112,7 @@ static dbg_status cmd_load_syms(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN u
     if (!path[0])
         return cmd_fail(args, path_at, "expected a symbol file");
     if (cmd_at_end(args))
-        return dbg_sym_load_found(dbg, path);
+        return load_name_or_address(dbg, args, path_at, path);
     /* parse the base address(can be an expression) */
     status = expr_eval(dbg, args, &base);
     if (status != DBG_OK)
@@ -2066,6 +2143,16 @@ static bool same_name(IN const char *left, IN const char *right)
     return *left == '\0' && *right == '\0';
 }
 
+static bool module_loaded(IN const dbg_ctx *dbg, IN const char *name)
+{
+    int index;
+
+    for (index = 0; index < dbg_module_count(dbg); index++)
+        if (same_name(dbg_module_get(dbg, index)->name, name))
+            return true;
+    return false;
+}
+
 /* unload <module|addr|*>: a name as lm shows it, an address inside the module, or all. */
 static dbg_status cmd_unload(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
 {
@@ -2076,8 +2163,10 @@ static dbg_status cmd_unload(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uint
     dbg_status        status;
     int               index;
     int               found;
+    bool              named;
 
     (void)arg;
+    named = false;
     cmd_skip_ws(args);
     arg_at = args->cursor;
     if (!arg_word(args, word, sizeof word))
@@ -2095,12 +2184,15 @@ static dbg_status cmd_unload(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uint
             if (!same_name(dbg_module_get(dbg, index)->name, word))
                 continue;
             if (found >= 0)
-                return cmd_fail(args, arg_at, "%s is loaded more than once; give an address in it",
-                                word);
+                return cmd_fail(args, arg_at, "%s is loaded more than once; add the address of "
+                                "one: unload %s <addr> (see lm)", word, word);
             found = index;
         }
         if (found >= 0)
             return dbg_sym_unload(dbg, found);
+    } else if (module_loaded(dbg, word)) {
+        named = true;
+        arg_at = args->cursor;
     }
 
     /* Not a module name: an address (expression) inside one. */
@@ -2112,9 +2204,13 @@ static dbg_status cmd_unload(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uint
         return status;
     for (index = 0; index < dbg_module_count(dbg); index++) {
         module = dbg_module_get(dbg, index);
+        if (named && !same_name(module->name, word))
+            continue;
         if (addr >= module->base && addr < module->end)
             return dbg_sym_unload(dbg, index);
     }
+    if (named)
+        return cmd_fail(args, arg_at, "%s is not loaded at %" PRIx64 " (see lm)", word, addr);
     return cmd_fail(args, arg_at, "no loaded module at %" PRIx64 " (see lm)", addr);
 }
 
@@ -2294,6 +2390,37 @@ static void print_find_match(IN dbg_ctx *dbg, IN const dbg_find_match *match, IN
                 " (not a PE image)%s\n", path, match->base, name, match->offset, note);
 }
 
+static int recommended_match(IN const dbg_find_match *matches, IN int count, OUT int *aligned)
+{
+    int best;
+    int index;
+
+    *aligned = 0;
+    best = -1;
+    for (index = 0; index < count; index++) {
+        if (matches[index].aligned) {
+            (*aligned)++;
+            best = index;
+        }
+    }
+    /* one file with an aligned base among several is the one to load. */
+    return count < 2 || *aligned != 1 ? -1 : best;
+}
+
+static void choose_match(IN const dbg_find_match *matches, IN int count, OUT find_choice *choice)
+{
+    int aligned;
+    int best;
+
+    best = count == 1 ? 0 : recommended_match(matches, count, &aligned);
+    choice->candidates = count;
+    choice->chosen = best >= 0;
+    if (!choice->chosen)
+        return;
+    snprintf(choice->file, sizeof choice->file, "%s", matches[best].file);
+    choice->base = matches[best].base;
+}
+
 static void print_find_matches(IN dbg_ctx *dbg, IN const dbg_find_match *matches,
                                IN int count, IN int max)
 {
@@ -2304,17 +2431,7 @@ static void print_find_matches(IN dbg_ctx *dbg, IN const dbg_find_match *matches
     int index;
 
     shown = count < max ? count : max;
-    aligned = 0;
-    best = -1;
-    for (index = 0; index < shown; index++) {
-        if (matches[index].aligned) {
-            aligned++;
-            best = index;
-        }
-    }
-    /* one file with an aligned base among several is the one to load. */
-    if (shown < 2 || aligned != 1)
-        best = -1;
+    best = recommended_match(matches, shown, &aligned);
     for (pass = 0; pass < 2; pass++)
         for (index = 0; index < shown; index++)
             if (matches[index].aligned == (pass == 0))
@@ -2412,7 +2529,8 @@ static void describe_image(IN const dbg_image *image, OUT char *detail, IN size_
         snprintf(detail + len, cap - len, ", header at %" PRIx64, image->header);
 }
 
-static dbg_status find_symbol_bytes(IN OUT dbg_ctx *dbg, IN uint64_t addr)
+static dbg_status find_symbol_bytes(IN OUT dbg_ctx *dbg, IN uint64_t addr,
+                                    OPT_OUT find_choice *choice)
 {
     dbg_find_match *matches;
     int             count;
@@ -2433,12 +2551,14 @@ static dbg_status find_symbol_bytes(IN OUT dbg_ctx *dbg, IN uint64_t addr)
         dbg_out(dbg, DBG_OUT_NORMAL, "  %d match%s in %d file%s; find <addr> <ext> searches one "
                 "extension, find <addr> <ext> L<n> <dir> one folder\n", count,
                 count == 1 ? "" : "es", files, files == 1 ? "" : "s");
+        if (choice)
+            choose_match(matches, count, choice);
     }
     free(matches);
     return status;
 }
 
-static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr)
+static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr, OPT_OUT find_choice *choice)
 {
     dbg_image   image;
     char        detail[DBG_FIND_PATH * 4];
@@ -2454,14 +2574,14 @@ static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr)
                 "no image header found from %" PRIx64 " down to %" PRIx64
                 " and no .elf/.debug file in the symbol or executable folders is linked at it\n",
                 addr, image.lowest);
-        return find_symbol_bytes(dbg, addr);
+        return find_symbol_bytes(dbg, addr, choice);
     }
     if (!image.contains) {
         dbg_out(dbg, DBG_OUT_NORMAL,
                 "%" PRIx64 " is not inside an image: the %s image at %" PRIx64 " ends at %"
                 PRIx64 "\n", addr, image_format_name(image.format), image.base,
                 image.base + image.size);
-        return find_symbol_bytes(dbg, addr);
+        return find_symbol_bytes(dbg, addr, choice);
     }
     describe_image(&image, detail, sizeof detail);
     symbols = dbg_image_symbol_file(&image);
@@ -2475,13 +2595,19 @@ static dbg_status find_image(IN OUT dbg_ctx *dbg, IN uint64_t addr)
             dbg_out(dbg, DBG_OUT_NORMAL, "load %s %" PRIx64 "        ; %s image %" PRIx64 "-%"
                     PRIx64 "%s\n", path, image.bias, image_format_name(image.format), image.base,
                     image.base + image.size, detail);
+        if (choice) {
+            snprintf(choice->file, sizeof choice->file, "%s", symbols);
+            choice->base = image.bias;
+            choice->candidates = 1;
+            choice->chosen = true;
+        }
         return DBG_OK;
     }
     dbg_out(dbg, DBG_OUT_NORMAL,
             "%s image %" PRIx64 "-%" PRIx64 "%s, with no symbol file of its own%s\n",
             image_format_name(image.format), image.base, image.base + image.size, detail,
             image.name[0] ? "" : " and no debug record or matching file to name it");
-    return find_symbol_bytes(dbg, addr);
+    return find_symbol_bytes(dbg, addr, choice);
 }
 
 static dbg_status cmd_find_module(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN uintptr_t arg)
@@ -2505,7 +2631,7 @@ static dbg_status cmd_find_module(IN OUT dbg_ctx *dbg, IN OUT cmd_args *args, IN
     if (status != DBG_OK)
         return status;
     if (cmd_at_end(args))
-        return find_image(dbg, addr);
+        return find_image(dbg, addr, NULL);
     cmd_skip_ws(args);
     extension_at = args->cursor;
     status = arg_path(args, extension, sizeof extension);
@@ -3117,10 +3243,13 @@ static const cmd_def commands[] = {
     { ".monitor",    cmd_monitor,    0,                       CMD_TARGET,
       ".monitor <text>",            "send a target-specific command" },
     { "load",        cmd_load_syms,  0,                       0,
-      "load <file> [base|start end]", "load module symbols at base, find it in a range, or with "
-                                      "no address at the base find showed for it" },
+      "load <file> [base|start end] | load <addr>",
+                                    "load module symbols at base, find it in a range, or with "
+                                    "no address at the base find showed for it; load <addr> runs "
+                                    "find and loads the only or the recommended match" },
     { "unload",      cmd_unload,     0,                       0,
-      "unload <module|addr|*>",     "unload a module's symbols (by name, an address in it, or all)" },
+      "unload <module [addr]|addr|*>", "unload a module's symbols (by name, an address in it, or "
+                                       "all); add addr if the module is loaded more than once" },
     { "lm",          cmd_lm,         0,                       0,
       "lm",                         "list modules with symbols" },
     { ".cc",         cmd_call_conv,  0,                       0,

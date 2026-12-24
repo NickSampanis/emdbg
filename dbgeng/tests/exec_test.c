@@ -522,6 +522,20 @@ static void symbol_tests(dbg_ctx *dbg)
     }
     EXPECT("x *",                   DBG_OK, "4 symbols");
     EXPECT("unload exec_test_sym",  DBG_E_BADARG, "loaded more than once");
+    EXPECT("unload exec_test_sym 600000", DBG_E_BADARG, "exec_test_sym is not loaded at 600000");
+    EXPECT("unload exec_test_sym nosuch", DBG_E_BADARG, "unknown symbol 'nosuch'");
+    EXPECT("unload exec_test_sym 500000 1", DBG_E_BADARG, "unexpected '1'");
+    EXPECT("unload nosuch 500000",  DBG_E_BADARG, "unknown symbol 'nosuch'");
+    if (dbg_module_count(dbg) != 2) {
+        printf("FAIL: module count after bad unloads %d\n", dbg_module_count(dbg));
+        failures++;
+    }
+    EXPECT("unload Exec_Test_Sym 00000000`00500000", DBG_OK, "unloading exec_test_sym");
+    if (dbg_module_count(dbg) != 1 || dbg_module_get(dbg, 0)->base >= 0x500000) {
+        printf("FAIL: unload by name and address took the wrong module\n");
+        failures++;
+    }
+    EXPECT("load exec_test_sym 500000", DBG_OK, "Module added with name exec_test_sym: 00500000");
     EXPECT("unload 401000",         DBG_OK, "unloading exec_test_sym");
     EXPECT("load exec_test_sym 500000", DBG_OK, "unloading exec_test_sym");
     EXPECT("? main",                DBG_OK, "00000000`00501000");
@@ -537,6 +551,8 @@ static void symbol_tests(dbg_ctx *dbg)
     EXPECT("load exec_test_old.ids 0", DBG_E_BADARG, "not an .ids, .pdb or ELF file");
     EXPECT("load nosuch.ids 0",      DBG_E_BADARG, "symbol file not found");
     EXPECT("load exec_test_sym.ids", DBG_E_BADARG, "no image of that name found yet");
+    EXPECT("load nosuch",            DBG_E_BADARG, "no image of that name found yet");
+    EXPECT("load \"401000\"",        DBG_E_BADARG, "no image of that name found yet");
     EXPECT(".sympath \"a;b\"; .sympath", DBG_OK, "symbol path: a;b");
     EXPECT(".srcpath \"\"",         DBG_OK, "source path: \n");
     if (dbg_module_count(dbg) != 1) {
@@ -626,7 +642,10 @@ int main(void)
     dbg->state = DBG_STATE_RUNNING;
     EXPECT("? rax",                 DBG_E_BADARG, "not available while the target runs");
     EXPECT("t",                     DBG_E_RUNNING, "running");
+    EXPECT("load rip",              DBG_E_BADARG, "not available while the target runs");
+    EXPECT("load 401000",           DBG_E_RUNNING, "running");
     dbg->state = DBG_STATE_DISCONNECTED;
+    EXPECT("load 401000",           DBG_E_DISCONNECTED, "not connected");
     EXPECT("db 401000",             DBG_E_DISCONNECTED, "not connected");
     EXPECT("? 1+1",                 DBG_OK, ": 2 =");            /* works without a target */
     EXPECT("help",                  DBG_OK, "dump bytes");
